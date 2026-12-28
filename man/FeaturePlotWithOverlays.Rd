@@ -20,13 +20,25 @@ FeaturePlotWithOverlays(
   min_cells = 50,
   k_neighbors = 10,
   neighbor_homogeneity = 0.85,
-  contour_threshold = 0.05,
-  grid_size = 100,
-  merge_threshold = 0.08,
+  coverage = 0.95,
+  contour_threshold = NULL,
+  bandwidth = 0.01,
+  grid_size = 300,
+  merge_threshold = 0.04,
+  min_territory_width = 0.05,
+  padding = 0.01,
+  min_piece_fraction = 0.05,
+  largest_boundary_only = TRUE,
+  simplify_outlines = 0.003,
+  custom_regions = NULL,
+  custom_mode = c("overlay", "carve"),
+  custom_line_color = NULL,
+  custom_line_type = NULL,
   raster = FALSE,
+  stroke.size = NULL,
   slot = "data",
   assay = NULL,
-  largest_boundary_only = FALSE
+  ...
 )
 }
 \arguments{
@@ -60,29 +72,104 @@ FeaturePlotWithOverlays(
 
 \item{neighbor_homogeneity}{Numeric. Value between 0-1. Required local purity to keep a cell for boundary drawing. Default is 0.85.}
 
-\item{contour_threshold}{Numeric. Value between 0-1. The density threshold at which to draw the boundary lines, relative to the peak density of each cluster. Default is 0.05 (5 percent of peak density). Lower values wrap wider/looser; higher values hug tightly.}
+\item{coverage}{Numeric. Value between 0-1. Fraction of each cluster's (pruned) cells that the
+boundary should enclose, measured as a highest-density region. Lower values hug the dense
+core; higher values wrap sparse edges. Default is 0.95.}
 
-\item{grid_size}{Numeric. Grid size (n x n) for the 2D kernel density estimation. Default is 100. Higher values yield smoother contours.}
+\item{contour_threshold}{Numeric or NULL. Legacy option. If set (0-1), the boundary is drawn at
+this fraction of each cluster's peak density instead of using \code{coverage}. Default is NULL.}
 
-\item{merge_threshold}{Numeric. Proximity threshold scaled as a fraction of the coordinate span (Dim 1 + Dim 2) below which separate segments of the same cluster are merged. Default is 0.08 (8 percent). Increase this value to merge segments that are further apart.}
+\item{bandwidth}{Numeric. Standard deviation of the Gaussian smoothing kernel, as a fraction of the
+mean embedding span. Smaller values follow cell shapes more tightly. Default is 0.01.}
+
+\item{grid_size}{Numeric. Number of grid points per axis for the shared density grid. Default is 300.}
+
+\item{merge_threshold}{Numeric. Gap size, as a fraction of the mean embedding span, below which
+separate fragments of the same cluster are joined. Default is 0.04. Increase it to join
+fragments that are further apart.}
+
+\item{min_territory_width}{Numeric. Another cluster's territory narrower than this (as a fraction of
+the mean embedding span) is ignored when tracing a boundary, so thin streaks of foreign cells
+running through a cluster do not cut slits into its outline. Default is 0.05. Set to 0 to disable.}
+
+\item{padding}{Numeric. Outward margin added around each boundary, as a fraction of the mean
+embedding span, so the line sits just outside the cells rather than on top of them. The margin
+never extends into another cluster's territory. Default is 0.01.}
+
+\item{min_piece_fraction}{Numeric. Value between 0-1. Boundary polygons enclosing fewer than this
+fraction of a cluster's cells are discarded. Default is 0.05.}
+
+\item{largest_boundary_only}{Logical. If TRUE, keeps only the boundary polygon enclosing the most
+cells for each cluster. Default is TRUE.}
+
+\item{simplify_outlines}{Numeric. Set above 0 to reduce each outline to fewer anchor points, which
+makes the lines easy to reshape after exporting to PDF/SVG and opening in Adobe Illustrator
+(each outline is one closed path; every anchor can be dragged with the Direct Selection tool).
+The value is the largest allowed deviation from the full-detail outline, as a fraction of the
+mean embedding span. 0.003 keeps the shape almost unchanged; 0.006-0.01 gives roughly 15-40
+anchors per outline. Set to 0 for full detail. Default is 0.003.}
+
+\item{custom_regions}{Extra regions to outline and label, for populations that are not in
+\code{group_column}. Any of: the object returned by \code{SelectOverlayRegions()}; a named list
+of cell-name vectors (for example \code{list("Mki67hi AM" = CellSelector(DimPlot(obj)))});
+or a data frame of polygon vertices with columns \code{Label}, \code{Dim_1}, \code{Dim_2}
+(cells inside each polygon are used). Works with \code{group_column = NULL} too. Default is NULL.}
+
+\item{custom_mode}{Either "overlay" (default) or "carve". "overlay" draws each custom outline on
+top of the existing ones and leaves the cluster outlines unchanged, so a sub-population is shown
+nested inside its parent. "carve" reassigns the selected cells to the custom label before the
+outlines are computed, so the parent cluster's outline goes around the new population. Carved
+regions are exempt from \code{min_cells}.}
+
+\item{custom_line_color}{Character or NULL. Line and label-text colour for custom regions. NULL
+(default) draws them exactly like the cluster outlines.}
+
+\item{custom_line_type}{Character or NULL. Line type for custom regions. NULL (default) uses
+\code{line_type}, so custom and cluster outlines match.}
 
 \item{raster}{Logical. Whether to rasterize points in the Seurat FeaturePlot. Default is FALSE.}
 
-\item{slot}{Character. Expression slot to pull data from (e.g., "data", "counts"). Default is "data".}
+\item{stroke.size}{Numeric or NULL. Outline width of each cell's point. NULL (default) uses 0
+when \code{raster = TRUE} (removes the halo around points in rasterized plots) and Seurat's
+default otherwise. Passed to FeaturePlot when your Seurat version supports it, otherwise
+applied to the point layer directly.}
 
-\item{assay}{Character. Specific assay to pull feature data from. Default is NULL.}
+\item{slot}{Character. Expression slot/layer to pull data from (e.g., "data", "counts"). Default is "data".}
 
-\item{largest_boundary_only}{Logical. If TRUE, retains and plots only the largest boundary polygon (by enclosed area) for each cluster with identical cluster names. Default is FALSE.}
+\item{assay}{Character. Assay to pull feature data from. If set, it is made the default assay for
+the plot only. Default is NULL.}
+
+\item{...}{Further arguments passed to \code{Seurat::FeaturePlot}, such as \code{raster.dpi},
+\code{pt.size}, \code{cols}, \code{min.cutoff}, \code{max.cutoff}, \code{keep.scale} or
+\code{alpha}. If \code{cells} or \code{dims} are given, the overlays use them too.}
 }
 \value{
-A ggplot object containing the styled FeaturePlot with overlays.
+A ggplot/patchwork object containing the styled FeaturePlot with overlays.
 }
 \description{
-Generates a Seurat FeaturePlot with closed-loop boundaries around
-clusters and custom repelled/static centroid labels. It filters out low-count
-clusters and prunes border cells using a fast KNN homogeneity filter to prevent
-overlapping boundary lines. Instead of a convex hull, it uses 2D kernel density
-estimation to construct concave boundary lines that tightly follow the actual cell shapes.
+Generates a Seurat FeaturePlot with closed-loop boundaries around clusters and
+custom repelled/static centroid labels. Small clusters are dropped, border cells
+are pruned with a fast KNN homogeneity filter, and boundaries are traced from
+per-cluster kernel density estimates computed on one shared grid.
+}
+\details{
+How boundaries are built:
+\enumerate{
+  \item Every cluster's cells are binned onto the same global grid and smoothed with
+    the same Gaussian bandwidth, so all clusters are traced at the same resolution.
+  \item Each grid point is owned by the cluster with the highest local density
+    (a density "Voronoi" partition). Grid points with essentially no cells nearby are
+    owned by nobody. Because ownership is a partition decided once for all clusters,
+    a boundary can never cross into another cluster's territory, and the result does
+    not depend on the order clusters are processed in.
+  \item A cluster's region is the set of owned grid points whose density is high enough
+    to enclose \code{coverage} of the cluster's cells (a highest-density region).
+  \item Nearby fragments are joined with a morphological closing (dilate, then erode)
+    clipped back to the owned territory, so merged pieces keep their concave shape.
+  \item Each resulting polygon is checked against the actual cells: polygons holding
+    fewer than \code{min_piece_fraction} of the cluster's cells are dropped, and holes
+    are removed.
+}
 }
 \examples{
 \dontrun{
@@ -93,7 +180,8 @@ FeaturePlotWithOverlays(
   features = c("CD8A", "GZMB"),
   reduction = "tsne",
   group_column = "groups",
-  min_cells = 30
+  min_cells = 30,
+  raster.dpi = c(1024, 1024)
 )
 }
 }

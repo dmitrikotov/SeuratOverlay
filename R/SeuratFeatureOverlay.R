@@ -1,10 +1,27 @@
 #' FeaturePlot with Cluster Overlays
 #'
-#' Generates a Seurat FeaturePlot with closed-loop boundaries around
-#' clusters and custom repelled/static centroid labels. It filters out low-count
-#' clusters and prunes border cells using a fast KNN homogeneity filter to prevent
-#' overlapping boundary lines. Instead of a convex hull, it uses 2D kernel density
-#' estimation to construct concave boundary lines that tightly follow the actual cell shapes.
+#' Generates a Seurat FeaturePlot with closed-loop boundaries around clusters and
+#' custom repelled/static centroid labels. Small clusters are dropped, border cells
+#' are pruned with a fast KNN homogeneity filter, and boundaries are traced from
+#' per-cluster kernel density estimates computed on one shared grid.
+#'
+#' How boundaries are built:
+#' \enumerate{
+#'   \item Every cluster's cells are binned onto the same global grid and smoothed with
+#'     the same Gaussian bandwidth, so all clusters are traced at the same resolution.
+#'   \item Each grid point is owned by the cluster with the highest local density
+#'     (a density "Voronoi" partition). Grid points with essentially no cells nearby are
+#'     owned by nobody. Because ownership is a partition decided once for all clusters,
+#'     a boundary can never cross into another cluster's territory, and the result does
+#'     not depend on the order clusters are processed in.
+#'   \item A cluster's region is the set of owned grid points whose density is high enough
+#'     to enclose \code{coverage} of the cluster's cells (a highest-density region).
+#'   \item Nearby fragments are joined with a morphological closing (dilate, then erode)
+#'     clipped back to the owned territory, so merged pieces keep their concave shape.
+#'   \item Each resulting polygon is checked against the actual cells: polygons holding
+#'     fewer than \code{min_piece_fraction} of the cluster's cells are dropped, and holes
+#'     are removed.
+#' }
 #'
 #' @param object A Seurat object.
 #' @param features Character vector. Gene(s)/feature(s) to visualize.
@@ -21,25 +38,70 @@
 #' @param min_cells Numeric. Minimum cell count required to outline/label a cluster. Default is 50.
 #' @param k_neighbors Numeric. Number of nearest neighbors to evaluate for border pruning. Default is 10.
 #' @param neighbor_homogeneity Numeric. Value between 0-1. Required local purity to keep a cell for boundary drawing. Default is 0.85.
-#' @param contour_threshold Numeric. Value between 0-1. The density threshold at which to draw the boundary lines, relative to the peak density of each cluster. Default is 0.05 (5 percent of peak density). Lower values wrap wider/looser; higher values hug tightly.
-#' @param grid_size Numeric. Grid size (n x n) for the 2D kernel density estimation. Default is 100. Higher values yield smoother contours.
-#' @param merge_threshold Numeric. Proximity threshold scaled as a fraction of the coordinate span (Dim 1 + Dim 2) below which separate segments of the same cluster are merged. Default is 0.08 (8 percent). Increase this value to merge segments that are further apart.
+#' @param coverage Numeric. Value between 0-1. Fraction of each cluster's (pruned) cells that the
+#'   boundary should enclose, measured as a highest-density region. Lower values hug the dense
+#'   core; higher values wrap sparse edges. Default is 0.95.
+#' @param contour_threshold Numeric or NULL. Legacy option. If set (0-1), the boundary is drawn at
+#'   this fraction of each cluster's peak density instead of using \code{coverage}. Default is NULL.
+#' @param bandwidth Numeric. Standard deviation of the Gaussian smoothing kernel, as a fraction of the
+#'   mean embedding span. Smaller values follow cell shapes more tightly. Default is 0.01.
+#' @param grid_size Numeric. Number of grid points per axis for the shared density grid. Default is 300.
+#' @param merge_threshold Numeric. Gap size, as a fraction of the mean embedding span, below which
+#'   separate fragments of the same cluster are joined. Default is 0.04. Increase it to join
+#'   fragments that are further apart.
+#' @param min_territory_width Numeric. Another cluster's territory narrower than this (as a fraction of
+#'   the mean embedding span) is ignored when tracing a boundary, so thin streaks of foreign cells
+#'   running through a cluster do not cut slits into its outline. Default is 0.05. Set to 0 to disable.
+#' @param padding Numeric. Outward margin added around each boundary, as a fraction of the mean
+#'   embedding span, so the line sits just outside the cells rather than on top of them. The margin
+#'   never extends into another cluster's territory. Default is 0.01.
+#' @param min_piece_fraction Numeric. Value between 0-1. Boundary polygons enclosing fewer than this
+#'   fraction of a cluster's cells are discarded. Default is 0.05.
+#' @param largest_boundary_only Logical. If TRUE, keeps only the boundary polygon enclosing the most
+#'   cells for each cluster. Default is TRUE.
+#' @param simplify_outlines Numeric. Set above 0 to reduce each outline to fewer anchor points, which
+#'   makes the lines easy to reshape after exporting to PDF/SVG and opening in Adobe Illustrator
+#'   (each outline is one closed path; every anchor can be dragged with the Direct Selection tool).
+#'   The value is the largest allowed deviation from the full-detail outline, as a fraction of the
+#'   mean embedding span. 0.003 keeps the shape almost unchanged; 0.006-0.01 gives roughly 15-40
+#'   anchors per outline. Set to 0 for full detail. Default is 0.003.
+#' @param custom_regions Extra regions to outline and label, for populations that are not in
+#'   \code{group_column}. Any of: the object returned by \code{SelectOverlayRegions()}; a named list
+#'   of cell-name vectors (for example \code{list("Mki67hi AM" = CellSelector(DimPlot(obj)))});
+#'   or a data frame of polygon vertices with columns \code{Label}, \code{Dim_1}, \code{Dim_2}
+#'   (cells inside each polygon are used). Works with \code{group_column = NULL} too. Default is NULL.
+#' @param custom_mode Either "overlay" (default) or "carve". "overlay" draws each custom outline on
+#'   top of the existing ones and leaves the cluster outlines unchanged, so a sub-population is shown
+#'   nested inside its parent. "carve" reassigns the selected cells to the custom label before the
+#'   outlines are computed, so the parent cluster's outline goes around the new population. Carved
+#'   regions are exempt from \code{min_cells}.
+#' @param custom_line_color Character or NULL. Line and label-text colour for custom regions. NULL
+#'   (default) draws them exactly like the cluster outlines.
+#' @param custom_line_type Character or NULL. Line type for custom regions. NULL (default) uses
+#'   \code{line_type}, so custom and cluster outlines match.
 #' @param raster Logical. Whether to rasterize points in the Seurat FeaturePlot. Default is FALSE.
-#' @param slot Character. Expression slot to pull data from (e.g., "data", "counts"). Default is "data".
-#' @param assay Character. Specific assay to pull feature data from. Default is NULL.
-#' @param largest_boundary_only Logical. If TRUE, retains and plots only the largest boundary polygon (by enclosed area) for each cluster with identical cluster names. Default is FALSE.
+#' @param stroke.size Numeric or NULL. Outline width of each cell's point. NULL (default) uses 0
+#'   when \code{raster = TRUE} (removes the halo around points in rasterized plots) and Seurat's
+#'   default otherwise. Passed to FeaturePlot when your Seurat version supports it, otherwise
+#'   applied to the point layer directly.
+#' @param slot Character. Expression slot/layer to pull data from (e.g., "data", "counts"). Default is "data".
+#' @param assay Character. Assay to pull feature data from. If set, it is made the default assay for
+#'   the plot only. Default is NULL.
+#' @param ... Further arguments passed to \code{Seurat::FeaturePlot}, such as \code{raster.dpi},
+#'   \code{pt.size}, \code{cols}, \code{min.cutoff}, \code{max.cutoff}, \code{keep.scale} or
+#'   \code{alpha}. If \code{cells} or \code{dims} are given, the overlays use them too.
 #'
-#' @importFrom Seurat Embeddings FeaturePlot
+#' @importFrom Seurat Embeddings FeaturePlot DefaultAssay DefaultAssay<-
 #' @importFrom RANN nn2
 #' @importFrom ggrepel geom_label_repel
 #' @importFrom ggplot2 geom_label geom_polygon theme_minimal labs aes unit theme guides guide_colorbar element_blank element_line element_text
-#' @importFrom dplyr %>% count filter group_by mutate slice summarize ungroup group_modify slice_max
 #' @importFrom patchwork plot_layout plot_annotation wrap_plots
-#' @importFrom MASS kde2d
-#' @importFrom grDevices contourLines chull
+#' @importFrom grDevices contourLines
+#' @importFrom stats dnorm quantile median
 #' @importFrom mgcv in.out
+#' @importFrom utils globalVariables
 #'
-#' @return A ggplot object containing the styled FeaturePlot with overlays.
+#' @return A ggplot/patchwork object containing the styled FeaturePlot with overlays.
 #' @export
 #'
 #' @examples
@@ -51,7 +113,8 @@
 #'   features = c("CD8A", "GZMB"),
 #'   reduction = "tsne",
 #'   group_column = "groups",
-#'   min_cells = 30
+#'   min_cells = 30,
+#'   raster.dpi = c(1024, 1024)
 #' )
 #' }
 FeaturePlotWithOverlays <- function(object,
@@ -69,355 +132,251 @@ FeaturePlotWithOverlays <- function(object,
                                     min_cells = 50,
                                     k_neighbors = 10,
                                     neighbor_homogeneity = 0.85,
-                                    contour_threshold = 0.05,
-                                    grid_size = 100,
-                                    merge_threshold = 0.08,
+                                    coverage = 0.95,
+                                    contour_threshold = NULL,
+                                    bandwidth = 0.01,
+                                    grid_size = 300,
+                                    merge_threshold = 0.04,
+                                    min_territory_width = 0.05,
+                                    padding = 0.01,
+                                    min_piece_fraction = 0.05,
+                                    largest_boundary_only = TRUE,
+                                    simplify_outlines = 0.003,
+                                    custom_regions = NULL,
+                                    custom_mode = c("overlay", "carve"),
+                                    custom_line_color = NULL,
+                                    custom_line_type = NULL,
                                     raster = FALSE,
+                                    stroke.size = NULL,
                                     slot = "data",
                                     assay = NULL,
-                                    largest_boundary_only = FALSE) {
+                                    ...) {
 
-  # Check if split.by is valid if provided (independent of group_column)
-  if (!is.null(split.by)) {
-    if (!split.by %in% colnames(object@meta.data)) {
-      stop(paste("split.by column", split.by, "not found in Seurat object metadata."))
+  # --- Step 0: Validate arguments passed through to FeaturePlot ---
+  dots <- list(...)
+  reserved <- c("object", "features", "reduction", "split.by", "order", "raster", "slot", "stroke.size")
+  clash <- intersect(names(dots), reserved)
+  if (length(clash) > 0) {
+    stop(paste("These arguments are set directly by FeaturePlotWithOverlays; pass them as named",
+               "arguments instead:", paste(clash, collapse = ", ")))
+  }
+  fp_formals <- names(formals(Seurat::FeaturePlot))
+  if (!"..." %in% fp_formals) {
+    unknown <- setdiff(names(dots), fp_formals)
+    if (length(unknown) > 0) {
+      stop(paste("Unknown argument(s) for Seurat::FeaturePlot:", paste(unknown, collapse = ", ")))
     }
   }
 
+  if (!is.null(split.by) && !split.by %in% colnames(object@meta.data)) {
+    stop(paste("split.by column", split.by, "not found in Seurat object metadata."))
+  }
+
   is_split <- !is.null(split.by)
-  is_multi_gene <- length(features) > 1
 
-  # Conditionally prepare overlay layers
-  if (is.null(group_column)) {
-    polygon_layer <- NULL
-    label_layer   <- NULL
-  } else {
+  # Overlays follow the same cells and dims as the FeaturePlot
+  plot_dims  <- if (!is.null(dots$dims)) dots$dims else c(1, 2)
+  plot_cells <- dots$cells
+
+  polygon_layer        <- NULL
+  custom_polygon_layer <- NULL
+  label_layer          <- NULL
+  overlay_xr           <- NULL
+  overlay_yr           <- NULL
+  custom_mode          <- match.arg(custom_mode)
+
+  if (!is.null(group_column) || !is.null(custom_regions)) {
     # --- Step 1: Extract Coordinates and Metadata ---
-    embed_coords <- as.data.frame(Seurat::Embeddings(object, reduction = reduction))
-    if (ncol(embed_coords) < 2) {
-      stop("Selected dimensional reduction must have at least 2 dimensions.")
+    emb <- Seurat::Embeddings(object, reduction = reduction)
+    if (ncol(emb) < max(plot_dims)) {
+      stop("Selected dimensional reduction does not have the requested dims.")
     }
-    colnames(embed_coords)[1:2] <- c("Dim_1", "Dim_2")
-
-    # Add the grouping variable from metadata
-    if (!group_column %in% colnames(object@meta.data)) {
-      stop(paste("Metadata column", group_column, "not found in Seurat object."))
+    embed_coords <- data.frame(
+      Dim_1 = emb[, plot_dims[1]],
+      Dim_2 = emb[, plot_dims[2]],
+      row.names = rownames(emb)
+    )
+    if (!is.null(plot_cells)) {
+      if (is.numeric(plot_cells)) plot_cells <- colnames(object)[plot_cells]
+      embed_coords <- embed_coords[rownames(embed_coords) %in% plot_cells, , drop = FALSE]
     }
-    embed_coords$Cluster <- object[[group_column]][, 1]
 
-    # --- Step 2: Filter for Specific Idents if requested ---
-    if (!is.null(idents_to_plot)) {
-      invalid_idents <- setdiff(idents_to_plot, unique(embed_coords$Cluster))
-      if (length(invalid_idents) > 0) {
-        warning(paste("The following idents were not found in the metadata and will be ignored:",
-                      paste(invalid_idents, collapse = ", ")))
+    # The full plotted extent is used for the shared grid, so it is taken before filtering
+    full_extent <- embed_coords[, c("Dim_1", "Dim_2")]
+
+    # Custom regions: named list of cell names, a polygon data frame, or SelectOverlayRegions() output
+    custom_cells <- .resolve_custom_regions(custom_regions, embed_coords)
+    custom_labels <- names(custom_cells)
+
+    if (!is.null(group_column)) {
+      if (!group_column %in% colnames(object@meta.data)) {
+        stop(paste("Metadata column", group_column, "not found in Seurat object."))
       }
-      embed_coords <- embed_coords %>% dplyr::filter(Cluster %in% idents_to_plot)
-    }
-
-    # --- Step 3: Filter out Small Clusters ---
-    cluster_counts <- embed_coords %>%
-      dplyr::count(Cluster) %>%
-      dplyr::filter(n >= min_cells)
-
-    if (nrow(cluster_counts) == 0) {
-      stop(paste("No clusters have at least", min_cells, "cells. Try lowering min_cells."))
-    }
-
-    embed_coords <- embed_coords %>%
-      dplyr::filter(Cluster %in% cluster_counts$Cluster)
-
-    # --- Step 4: Fast KNN Neighborhood Homogeneity Filter ---
-    if (nrow(embed_coords) > k_neighbors) {
-      nn_results <- RANN::nn2(
-        data = embed_coords[, c("Dim_1", "Dim_2")],
-        k = k_neighbors + 1
-      )
-
-      # Extract neighbor indices, ignoring self (first column)
-      neighbor_indices <- nn_results$nn.idx[, 2:(k_neighbors + 1)]
-
-      # Map neighbor indices to corresponding cluster labels
-      neighbor_clusters <- matrix(
-        embed_coords$Cluster[neighbor_indices],
-        nrow = nrow(embed_coords),
-        ncol = k_neighbors
-      )
-
-      # Calculate homogeneity scores and filter out border/interface cells
-      homogeneity_scores <- rowSums(neighbor_clusters == embed_coords$Cluster) / k_neighbors
-      embed_coords$Homogeneity <- homogeneity_scores
-      embed_coords_clean <- embed_coords %>% dplyr::filter(Homogeneity >= neighbor_homogeneity)
+      embed_coords$Cluster <- as.character(object@meta.data[rownames(embed_coords), group_column])
     } else {
-      embed_coords_clean <- embed_coords
+      embed_coords$Cluster <- NA_character_
     }
 
-    # --- Step 5: Compute Concave Density-Based Outlines (Contours) ---
-    # We compute the boundaries sequentially. For each cluster, we mask its density grid
-    # to be 0 where other clusters are closer, AND where the grid points fall inside
-    # any previously computed cluster boundaries. This guarantees that no cluster boundary
-    # line can cross into or be inside another cluster's boundary.
-    cluster_sizes <- table(embed_coords_clean$Cluster)
-    unique_clusters <- names(sort(cluster_sizes, decreasing = FALSE)) # Smaller clusters first
-    hull_list <- list()
+    # In "carve" mode, selected cells are relabelled so the parent cluster's outline goes around them
+    if (custom_mode == "carve" && length(custom_cells) > 0) {
+      clash <- intersect(custom_labels, unique(embed_coords$Cluster))
+      if (length(clash) > 0) {
+        warning(paste("Custom region label(s) also used in", group_column, "- their cells will be",
+                      "merged with that cluster:", paste(clash, collapse = ", ")))
+      }
+      for (lab in custom_labels) {
+        embed_coords$Cluster[rownames(embed_coords) %in% custom_cells[[lab]]] <- lab
+      }
+    }
 
-    for (cl in unique_clusters) {
-      cl_data <- embed_coords_clean[embed_coords_clean$Cluster == cl, ]
-      if (nrow(cl_data) < 5) next
+    hull_data <- data.frame(Cluster = character(), Dim_1 = numeric(), Dim_2 = numeric(),
+                            Piece = character(), Custom = logical())
+    centroids <- data.frame(Cluster = character(), Piece = character(),
+                            Dim_1 = numeric(), Dim_2 = numeric(), Custom = logical())
 
-      # Calculate coordinate limits with 15% padding
-      range_1 <- range(cl_data$Dim_1)
-      range_2 <- range(cl_data$Dim_2)
-      span_1 <- range_1[2] - range_1[1]
-      span_2 <- range_2[2] - range_2[1]
-      lims_1 <- c(range_1[1] - 0.15 * span_1, range_1[2] + 0.15 * span_1)
-      lims_2 <- c(range_2[1] - 0.15 * span_2, range_2[2] + 0.15 * span_2)
-
-      # Estimate 2D spatial density with padded limits
-      dens <- MASS::kde2d(cl_data$Dim_1, cl_data$Dim_2, n = grid_size, lims = c(lims_1, lims_2))
-
-      # Generate grid intersection coordinates
-      grid_coords <- expand.grid(Dim_1 = dens$x, Dim_2 = dens$y)
-
-      # Find the single closest real cell to each grid intersection across the clean dataset
-      nn_grid <- RANN::nn2(
-        data = embed_coords_clean[, c("Dim_1", "Dim_2")],
-        query = grid_coords,
-        k = 1
-      )
-
-      # Identify the closest cluster label for each grid coordinate
-      nearest_cluster <- embed_coords_clean$Cluster[nn_grid$nn.idx[, 1]]
-
-      # Mask density values to 0 along Voronoi decision boundaries with other clusters
-      is_foreign <- nearest_cluster != cl
-      dens$z[is_foreign] <- 0
-
-      # ALSO mask density values to 0 if grid points fall inside any already computed boundaries.
-      # This strictly prevents incoming cluster contours from nesting inside existing ones.
-      if (length(hull_list) > 0) {
-        for (prev_hull in hull_list) {
-          for (p_id in unique(prev_hull$Piece)) {
-            piece_data <- prev_hull[prev_hull$Piece == p_id, c("Dim_1", "Dim_2")]
-            # Use mgcv::in.out for highly optimized C-compiled point-in-polygon test
-            is_inside <- mgcv::in.out(as.matrix(piece_data), as.matrix(grid_coords))
-            dens$z[is_inside] <- 0
-          }
+    base_coords <- embed_coords[!is.na(embed_coords$Cluster), , drop = FALSE]
+    if (nrow(base_coords) > 0) {
+      # --- Step 2: Filter for Specific Idents if requested ---
+      if (!is.null(idents_to_plot)) {
+        idents_to_plot <- as.character(idents_to_plot)
+        invalid_idents <- setdiff(idents_to_plot, unique(base_coords$Cluster))
+        if (length(invalid_idents) > 0) {
+          warning(paste("The following idents were not found in the metadata and will be ignored:",
+                        paste(invalid_idents, collapse = ", ")))
         }
       }
 
-      # Find threshold value relative to peak density of the masked grid
-      peak_density <- max(dens$z)
-      level_threshold <- peak_density * contour_threshold
+      # --- Step 3: Filter out Small Clusters (carved custom regions are exempt) ---
+      cluster_counts <- table(base_coords$Cluster)
+      big_clusters <- names(cluster_counts)[cluster_counts >= min_cells]
+      if (custom_mode == "carve") big_clusters <- union(big_clusters, custom_labels)
 
-      if (level_threshold <= 0) next
+      if (length(big_clusters) == 0) {
+        stop(paste("No clusters have at least", min_cells, "cells. Try lowering min_cells."))
+      }
 
-      # Extract contour coordinates at threshold
-      contours <- grDevices::contourLines(dens$x, dens$y, dens$z, levels = level_threshold)
+      # All clusters that pass min_cells take part in the ownership partition, so a cluster you
+      # did not ask to outline still stops its neighbours' boundaries from spilling over it.
+      base_coords <- base_coords[base_coords$Cluster %in% big_clusters, , drop = FALSE]
 
-      if (length(contours) == 0) next
-
-      # Format individual contour polygons, ensuring closed paths.
-      pieces_list <- lapply(seq_along(contours), function(i) {
-        cx <- contours[[i]]$x
-        cy <- contours[[i]]$y
-
-        if (cx[1] != cx[length(cx)] || cy[1] != cy[length(cy)]) {
-          cx <- c(cx, cx[1])
-          cy <- c(cy, cy[1])
-        }
-
-        data.frame(
-          Dim_1 = cx,
-          Dim_2 = cy,
-          Piece_ID = i
+      # --- Step 4: Fast KNN Neighborhood Homogeneity Filter ---
+      if (nrow(base_coords) > k_neighbors) {
+        nn_results <- RANN::nn2(
+          data = base_coords[, c("Dim_1", "Dim_2")],
+          k = k_neighbors + 1
         )
-      })
-
-      num_pieces <- length(pieces_list)
-      if (num_pieces == 0) next
-
-      # Define spatial touching/merging threshold (fraction of total coordinate dimensions)
-      touch_threshold <- merge_threshold * (span_1 + span_2)
-
-      # Initialize each piece in its own group
-      group_assignments <- seq_len(num_pieces)
-
-      # Check pairwise proximity of segments to group touching/very close pieces together
-      if (num_pieces > 1) {
-        for (i in 1:(num_pieces - 1)) {
-          for (j in (i + 1):num_pieces) {
-            p_i <- pieces_list[[i]][, c("Dim_1", "Dim_2")]
-            p_j <- pieces_list[[j]][, c("Dim_1", "Dim_2")]
-
-            # Fast nearest neighbor search between contour boundaries
-            nn_dist <- RANN::nn2(data = p_i, query = p_j, k = 1)
-            min_d <- min(nn_dist$nn.dists)
-
-            if (min_d < touch_threshold) {
-              g_to_change <- group_assignments[j]
-              group_assignments[group_assignments == g_to_change] <- group_assignments[i]
-            }
-          }
-        }
+        neighbor_indices <- nn_results$nn.idx[, 2:(k_neighbors + 1), drop = FALSE]
+        neighbor_clusters <- matrix(
+          base_coords$Cluster[neighbor_indices],
+          nrow = nrow(base_coords),
+          ncol = k_neighbors
+        )
+        homogeneity_scores <- rowSums(neighbor_clusters == base_coords$Cluster) / k_neighbors
+        base_coords_clean <- base_coords[homogeneity_scores >= neighbor_homogeneity, , drop = FALSE]
+      } else {
+        base_coords_clean <- base_coords
       }
 
-      # Assemble final polygons
-      final_pieces <- list()
-      unique_groups <- unique(group_assignments)
-
-      for (g_idx in seq_along(unique_groups)) {
-        g <- unique_groups[g_idx]
-        member_indices <- which(group_assignments == g)
-
-        # Combine all coordinates from pieces belonging to this group
-        combined_pts <- do.call(rbind, lapply(member_indices, function(idx) pieces_list[[idx]]))
-
-        if (length(member_indices) > 1) {
-          # Joining boundaries by taking the convex hull of combined points of the touching pieces
-          hull_idx <- grDevices::chull(combined_pts$Dim_1, combined_pts$Dim_2)
-          joined_cx <- combined_pts$Dim_1[hull_idx]
-          joined_cy <- combined_pts$Dim_2[hull_idx]
-
-          # Ensure it forms a completely closed path
-          joined_cx <- c(joined_cx, joined_cx[1])
-          joined_cy <- c(joined_cy, joined_cy[1])
-
-          final_pieces[[g_idx]] <- data.frame(
-            Cluster = cl,
-            Dim_1 = joined_cx,
-            Dim_2 = joined_cy,
-            Piece = paste0(cl, "_G", g_idx)
-          )
-        } else {
-          # Keep original concave contour shape for non-touching islands
-          final_pieces[[g_idx]] <- data.frame(
-            Cluster = cl,
-            Dim_1 = combined_pts$Dim_1,
-            Dim_2 = combined_pts$Dim_2,
-            Piece = paste0(cl, "_G", g_idx)
-          )
-        }
+      # --- Step 5: Compute boundaries on a shared, ownership-partitioned density grid ---
+      outline_clusters <- if (is.null(idents_to_plot)) {
+        unique(base_coords$Cluster)
+      } else {
+        intersect(union(idents_to_plot, if (custom_mode == "carve") custom_labels),
+                  unique(base_coords$Cluster))
       }
 
-      cluster_hulls <- do.call(rbind, final_pieces)
-      if (!is.null(cluster_hulls) && nrow(cluster_hulls) > 0) {
-        hull_list[[cl]] <- cluster_hulls
+      boundaries <- .compute_cluster_boundaries(
+        clean_coords          = base_coords_clean,
+        all_coords            = base_coords,
+        extent_coords         = full_extent,
+        outline_clusters      = outline_clusters,
+        grid_size             = grid_size,
+        bandwidth             = bandwidth,
+        coverage              = coverage,
+        contour_threshold     = contour_threshold,
+        merge_threshold       = merge_threshold,
+        min_territory_width   = min_territory_width,
+        padding               = padding,
+        min_piece_fraction    = min_piece_fraction,
+        largest_boundary_only = largest_boundary_only
+      )
+      if (nrow(boundaries$polygons) > 0) {
+        is_custom <- custom_mode == "carve" & boundaries$polygons$Cluster %in% custom_labels
+        hull_data <- rbind(hull_data, cbind(boundaries$polygons, Custom = is_custom))
+        centroids <- rbind(centroids, cbind(boundaries$anchors,
+                                            Custom = boundaries$anchors$Cluster %in%
+                                              custom_labels & custom_mode == "carve"))
       }
     }
 
-    # Combine all cluster hulls into a single data frame
-    if (length(hull_list) > 0) {
-      hull_data <- do.call(rbind, hull_list)
+    # --- Step 5b: Overlay-mode custom regions, each outlined on its own ---
+    # They are drawn on top of the cluster outlines (nested inside them if that is where they are)
+    # and may overlap each other.
+    if (custom_mode == "overlay" && length(custom_cells) > 0) {
+      for (lab in custom_labels) {
+        reg <- embed_coords[rownames(embed_coords) %in% custom_cells[[lab]], c("Dim_1", "Dim_2")]
+        if (nrow(reg) < 5) {
+          warning(paste0("Custom region '", lab, "' has fewer than 5 plotted cells and was skipped."))
+          next
+        }
+        reg$Cluster <- lab
+        b <- .compute_cluster_boundaries(
+          clean_coords = reg, all_coords = reg, extent_coords = full_extent,
+          outline_clusters = lab, grid_size = grid_size, bandwidth = bandwidth,
+          coverage = coverage, contour_threshold = contour_threshold,
+          merge_threshold = merge_threshold, min_territory_width = 0, padding = padding,
+          min_piece_fraction = min_piece_fraction, largest_boundary_only = largest_boundary_only
+        )
+        if (nrow(b$polygons) == 0) {
+          warning(paste0("No outline could be drawn for custom region '", lab, "'."))
+          next
+        }
+        b$polygons$Piece <- paste0("custom::", b$polygons$Piece)
+        b$anchors$Piece  <- paste0("custom::", b$anchors$Piece)
+        hull_data <- rbind(hull_data, cbind(b$polygons, Custom = TRUE))
+        centroids <- rbind(centroids, cbind(b$anchors, Custom = TRUE))
+      }
+    }
+
+    # --- Step 5c: Optionally reduce anchor points for editing in vector software ---
+    if (simplify_outlines > 0 && nrow(hull_data) > 0) {
+      tol <- simplify_outlines * mean(c(diff(range(full_extent$Dim_1)), diff(range(full_extent$Dim_2))))
+      hull_data <- do.call(rbind, lapply(split(hull_data, factor(hull_data$Piece, unique(hull_data$Piece))),
+                                         function(pc) {
+        keep <- .simplify_ring(pc$Dim_1, pc$Dim_2, tol)
+        pc[keep, , drop = FALSE]
+      }))
       rownames(hull_data) <- NULL
-    } else {
-      hull_data <- data.frame()
     }
 
-    # Filter to only the single largest boundary piece per cluster if requested
-    if (largest_boundary_only && nrow(hull_data) > 0) {
-      poly_area <- function(x, y) {
-        n <- length(x)
-        if (n < 3) return(0)
-        0.5 * abs(sum(x[1:(n - 1)] * y[2:n] - x[2:n] * y[1:(n - 1)]))
+    # --- Step 6: Label anchors (repelled mode moves anchors onto the boundary) ---
+    if (nrow(hull_data) > 0) {
+      if (repel_labels) {
+        global_center <- c(mean(embed_coords$Dim_1), mean(embed_coords$Dim_2))
+        centroids <- do.call(rbind, lapply(seq_len(nrow(centroids)), function(r) {
+          pc <- centroids[r, ]
+          piece <- hull_data[hull_data$Piece == pc$Piece, ]
+          other_hulls <- hull_data[hull_data$Cluster != pc$Cluster, ]
+          if (nrow(other_hulls) > 0) {
+            # Boundary point that is furthest from any other cluster's boundary
+            nn_d <- RANN::nn2(data = other_hulls[, c("Dim_1", "Dim_2")],
+                              query = piece[, c("Dim_1", "Dim_2")], k = 1)
+            best_idx <- which.max(nn_d$nn.dists[, 1])[1]
+          } else {
+            # Fallback: boundary point pointing away from the global centre
+            v <- c(pc$Dim_1, pc$Dim_2) - global_center
+            if (sqrt(sum(v^2)) == 0) v <- c(0, 1)
+            proj <- (piece$Dim_1 - pc$Dim_1) * v[1] + (piece$Dim_2 - pc$Dim_2) * v[2]
+            best_idx <- which.max(proj)[1]
+          }
+          data.frame(Cluster = pc$Cluster, Piece = pc$Piece,
+                     Dim_1 = piece$Dim_1[best_idx], Dim_2 = piece$Dim_2[best_idx],
+                     Custom = pc$Custom)
+        }))
       }
 
-      piece_areas <- hull_data %>%
-        dplyr::group_by(Cluster, Piece) %>%
-        dplyr::summarize(
-          area = poly_area(Dim_1, Dim_2),
-          .groups = "drop"
-        ) %>%
-        dplyr::group_by(Cluster) %>%
-        dplyr::slice_max(area, n = 1, with_ties = FALSE) %>%
-        dplyr::ungroup()
-
-      hull_data <- hull_data %>%
-        dplyr::filter(Piece %in% piece_areas$Piece)
-    }
-
-    # --- Step 6: Compute Robust Centroids and Target Anchors for Labels ---
-    if (nrow(hull_data) == 0) {
-      polygon_layer <- NULL
-      label_layer <- NULL
-    } else {
-      global_center <- c(mean(embed_coords$Dim_1), mean(embed_coords$Dim_2))
-
-      centroids <- hull_data %>%
-        dplyr::group_by(Cluster, Piece) %>%
-        dplyr::group_modify(~ {
-          poly_x <- .x$Dim_1
-          poly_y <- .x$Dim_2
-          center_x <- mean(poly_x)
-          center_y <- mean(poly_y)
-
-          # Get real cells belonging to this specific cluster
-          cluster_cells <- embed_coords_clean %>% dplyr::filter(Cluster == .y$Cluster)
-
-          if (nrow(cluster_cells) == 0) return(data.frame())
-
-          # Find the robust medoid cell closest to the center of this specific boundary piece
-          dists_to_center <- sqrt((cluster_cells$Dim_1 - center_x)^2 + (cluster_cells$Dim_2 - center_y)^2)
-          best_cell_idx <- which.min(dists_to_center)[1]
-
-          c_x <- cluster_cells$Dim_1[best_cell_idx]
-          c_y <- cluster_cells$Dim_2[best_cell_idx]
-
-          if (repel_labels) {
-            # Find all other clusters' boundary points to repel away from
-            other_hulls <- hull_data %>% dplyr::filter(Cluster != .y$Cluster)
-
-            if (nrow(other_hulls) > 0) {
-              # Fast pairwise calculation using nn2:
-              # For each boundary coordinate of our current piece, calculate minimum distance to any other cluster border
-              current_piece_coords <- data.frame(Dim_1 = poly_x, Dim_2 = poly_y)
-              nn_dist_results <- RANN::nn2(
-                data = other_hulls[, c("Dim_1", "Dim_2")],
-                query = current_piece_coords,
-                k = 1
-              )
-
-              # Find the index of our boundary point that maximizes the minimum distance to other clusters (argmax)
-              best_idx <- which.max(nn_dist_results$nn.dists)[1]
-
-              data.frame(
-                Dim_1 = poly_x[best_idx],
-                Dim_2 = poly_y[best_idx]
-              )
-            } else {
-              # Fallback: Outward projection from the global coordinate center if no other clusters exist
-              v_x <- c_x - global_center[1]
-              v_y <- c_y - global_center[2]
-              v_len <- sqrt(v_x^2 + v_y^2)
-
-              if (v_len > 0) {
-                u_x <- v_x / v_len
-                u_y <- v_y / v_len
-              } else {
-                u_x <- 0
-                u_y <- 1
-              }
-
-              max_rad <- max(sqrt((cluster_cells$Dim_1 - c_x)^2 + (cluster_cells$Dim_2 - c_y)^2), na.rm = TRUE)
-              est_label_x <- c_x + (max_rad * 1.5) * u_x
-              est_label_y <- c_y + (max_rad * 1.5) * u_y
-
-              dists <- sqrt((poly_x - est_label_x)^2 + (poly_y - est_label_y)^2)
-              best_idx <- which.min(dists)[1]
-
-              data.frame(
-                Dim_1 = poly_x[best_idx],
-                Dim_2 = poly_y[best_idx]
-              )
-            }
-          } else {
-            data.frame(
-              Dim_1 = c_x,
-              Dim_2 = c_y
-            )
-          }
-        }) %>%
-        dplyr::ungroup()
+      overlay_xr <- range(c(hull_data$Dim_1, centroids$Dim_1))
+      overlay_yr <- range(c(hull_data$Dim_2, centroids$Dim_2))
 
       # --- Step 7: Configure Label Layer ---
       if (repel_labels) {
@@ -425,7 +384,8 @@ FeaturePlotWithOverlays <- function(object,
           data = centroids,
           ggplot2::aes(x = Dim_1, y = Dim_2, label = Cluster),
           fill = "white",
-          color = "black",
+          color = ifelse(centroids$Custom & !is.null(custom_line_color),
+                         if (is.null(custom_line_color)) "black" else custom_line_color, "black"),
           fontface = "bold",
           family = "Helvetica",
           size = label_size,
@@ -445,7 +405,8 @@ FeaturePlotWithOverlays <- function(object,
           data = centroids,
           ggplot2::aes(x = Dim_1, y = Dim_2, label = Cluster),
           fill = "white",
-          color = "black",
+          color = ifelse(centroids$Custom & !is.null(custom_line_color),
+                         if (is.null(custom_line_color)) "black" else custom_line_color, "black"),
           fontface = "bold",
           family = "Helvetica",
           size = label_size,
@@ -455,38 +416,68 @@ FeaturePlotWithOverlays <- function(object,
         )
       }
 
-      # --- Step 8: Build Polygon Layer ---
-      polygon_layer <- ggplot2::geom_polygon(
-        data = hull_data,
-        ggplot2::aes(x = Dim_1, y = Dim_2, group = Piece),
-        color = "grey30",
-        fill = NA,
-        linetype = line_type,
-        linewidth = line_width,
-        alpha = 0.75,
-        inherit.aes = FALSE
-      )
+      # --- Step 8: Build Polygon Layers ---
+      base_hulls <- hull_data[!hull_data$Custom, , drop = FALSE]
+      cust_hulls <- hull_data[hull_data$Custom, , drop = FALSE]
+      if (nrow(base_hulls) > 0) {
+        polygon_layer <- ggplot2::geom_polygon(
+          data = base_hulls,
+          ggplot2::aes(x = Dim_1, y = Dim_2, group = Piece),
+          color = "grey30",
+          fill = NA,
+          linetype = line_type,
+          linewidth = line_width,
+          alpha = 0.75,
+          inherit.aes = FALSE
+        )
+      }
+      if (nrow(cust_hulls) > 0) {
+        custom_polygon_layer <- ggplot2::geom_polygon(
+          data = cust_hulls,
+          ggplot2::aes(x = Dim_1, y = Dim_2, group = Piece),
+          color = if (is.null(custom_line_color)) "grey30" else custom_line_color,
+          fill = NA,
+          linetype = if (is.null(custom_line_type)) line_type else custom_line_type,
+          linewidth = line_width,
+          alpha = 0.75,
+          inherit.aes = FALSE
+        )
+      }
     }
   }
 
   # --- Step 9: Generate Base FeaturePlot ---
-  base_plot <- Seurat::FeaturePlot(
-    object = object,
-    features = features,
-    reduction = reduction,
-    split.by = split.by,
-    order = order,
-    raster = raster,
-    slot = slot,
-    assay = assay
+  if (!is.null(assay)) {
+    Seurat::DefaultAssay(object) <- assay
+  }
+  fp_args <- c(
+    list(
+      object = object,
+      features = features,
+      reduction = reduction,
+      split.by = split.by,
+      order = order,
+      raster = raster,
+      slot = slot
+    ),
+    dots
   )
+  if (is.null(stroke.size) && isTRUE(raster)) stroke.size <- 0
+  stroke_native <- "stroke.size" %in% fp_formals
+  if (!is.null(stroke.size) && stroke_native) fp_args$stroke.size <- stroke.size
+  base_plot <- do.call(Seurat::FeaturePlot, fp_args)
+  if (!is.null(stroke.size) && !stroke_native) {
+    if (inherits(base_plot, "patchwork")) {
+      for (i in seq_along(base_plot)) base_plot[[i]] <- .set_point_stroke(base_plot[[i]], stroke.size)
+    } else {
+      base_plot <- .set_point_stroke(base_plot, stroke.size)
+    }
+  }
 
-  # Standard guide settings to suppress legend titles for non-split plots
   null_guides <- ggplot2::guides(
     color = ggplot2::guide_colorbar(title = NULL)
   )
 
-  # Theme modification for stripping grid lines, setting line widths, and using Helvetica with ticks.
   theme_clean_axes <- ggplot2::theme(
     text              = ggplot2::element_text(family = "Helvetica"),
     axis.text         = ggplot2::element_text(size = 12, color = "black", family = "Helvetica"),
@@ -517,15 +508,15 @@ FeaturePlotWithOverlays <- function(object,
       for (g in seq_len(num_genes)) {
         indices <- ((g - 1) * num_splits + 1):(g * num_splits)
 
-        # Define clean row guides displaying the specific feature/gene title in bold and italic
         clean_guides_g <- ggplot2::guides(
           color = ggplot2::guide_colorbar(title = features[g], title.position = "top")
         )
 
-        # Apply overlays to the subplots of this specific gene
         for (i in indices) {
+          base_plot[[i]] <- .widen_panel_limits(base_plot[[i]], overlay_xr, overlay_yr)
           base_plot[[i]] <- base_plot[[i]] +
             polygon_layer +
+            custom_polygon_layer +
             label_layer +
             ggplot2::theme_minimal() +
             theme_clean_axes +
@@ -536,10 +527,8 @@ FeaturePlotWithOverlays <- function(object,
             clean_guides_g
         }
 
-        # Extract processed subplots for this gene
         gene_plots_list <- lapply(indices, function(idx) base_plot[[idx]])
 
-        # Group panels, collect guides, and safely append annotation titles
         gene_row <- patchwork::wrap_plots(gene_plots_list, ncol = num_splits, guides = "collect") &
           ggplot2::theme(
             legend.position = "right",
@@ -557,14 +546,14 @@ FeaturePlotWithOverlays <- function(object,
           )
       }
 
-      # Stack all clean rows vertically
       final_plot <- patchwork::wrap_plots(gene_row_plots, ncol = 1)
 
     } else {
-      # Multi-gene plot with NO split.by (regular panel grid)
       for (i in seq_along(base_plot)) {
+        base_plot[[i]] <- .widen_panel_limits(base_plot[[i]], overlay_xr, overlay_yr)
         base_plot[[i]] <- base_plot[[i]] +
           polygon_layer +
+          custom_polygon_layer +
           label_layer +
           ggplot2::theme_minimal() +
           theme_clean_axes +
@@ -585,9 +574,10 @@ FeaturePlotWithOverlays <- function(object,
         null_guides
     }
   } else {
-    # Standard single-panel ggplot
+    base_plot <- .widen_panel_limits(base_plot, overlay_xr, overlay_yr)
     final_plot <- base_plot +
       polygon_layer +
+      custom_polygon_layer +
       label_layer +
       ggplot2::theme_minimal() +
       theme_clean_axes +
@@ -600,3 +590,667 @@ FeaturePlotWithOverlays <- function(object,
 
   return(final_plot)
 }
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+# Seurat::FeaturePlot fixes each panel's axes with scale_*_continuous(limits = ...) set to the rounded
+# range of the cells. ggplot2 turns any outline point beyond those limits into NA and geom_polygon then
+# joins the points either side of the gap with a straight line across the cluster. Widen the panel's
+# existing scales (cloned, so Seurat's other scale settings such as secondary axes are kept) so that
+# every outline and label fits.
+.widen_panel_limits <- function(p, xr, yr) {
+  if (is.null(xr) || is.null(yr)) return(p)
+  for (aes_name in c("x", "y")) {
+    rng <- if (aes_name == "x") xr else yr
+    sc <- p$scales$get_scales(aes_name)
+    if (is.null(sc)) next
+    lims <- sc$limits
+    if (is.null(lims) || is.function(lims) || length(lims) != 2 || any(is.na(lims))) next
+    new_lims <- c(min(lims[1], floor(rng[1])), max(lims[2], ceiling(rng[2])))
+    if (identical(as.numeric(new_lims), as.numeric(lims))) next
+    sc_new <- sc$clone()
+    sc_new$limits <- new_lims
+    p <- suppressMessages(p + sc_new)
+  }
+  p
+}
+
+# Set the stroke of every point layer in a ggplot (used when FeaturePlot has no stroke.size argument)
+.set_point_stroke <- function(p, stroke) {
+  for (k in seq_along(p$layers)) {
+    if (inherits(p$layers[[k]]$geom, "GeomPoint") || inherits(p$layers[[k]]$geom, "GeomScattermore")) {
+      p$layers[[k]]$aes_params$stroke <- stroke
+    }
+  }
+  p
+}
+
+# Ramer-Douglas-Peucker simplification of a closed ring. Returns the row indices to keep (the
+# closing duplicate vertex is dropped: geom_polygon closes the path itself, so every kept vertex
+# becomes exactly one anchor point in the exported file).
+.simplify_ring <- function(x, y, tol) {
+  n <- length(x)
+  if (n > 1 && x[1] == x[n] && y[1] == y[n]) n <- n - 1
+  if (n <= 4) return(seq_len(n))
+  x <- x[seq_len(n)]; y <- y[seq_len(n)]
+  # Split the ring at vertex 1 and the vertex farthest from it, then simplify each half as a line
+  far <- which.max((x - x[1])^2 + (y - y[1])^2)
+  keep <- logical(n); keep[c(1, far)] <- TRUE
+  rdp <- function(idx) {
+    stack <- list(c(1, length(idx)))
+    while (length(stack) > 0) {
+      se <- stack[[length(stack)]]; stack[[length(stack)]] <- NULL
+      a <- se[1]; b <- se[2]
+      if (b - a < 2) next
+      inner <- (a + 1):(b - 1)
+      ia <- idx[a]; ib <- idx[b]; ii <- idx[inner]
+      dx <- x[ib] - x[ia]; dy <- y[ib] - y[ia]; len <- sqrt(dx^2 + dy^2)
+      d <- if (len == 0) sqrt((x[ii] - x[ia])^2 + (y[ii] - y[ia])^2) else
+        abs(dy * x[ii] - dx * y[ii] + x[ib] * y[ia] - y[ib] * x[ia]) / len
+      k <- which.max(d)
+      if (d[k] > tol) {
+        keep[ii[k]] <<- TRUE
+        stack[[length(stack) + 1]] <- c(a, inner[k])
+        stack[[length(stack) + 1]] <- c(inner[k], b)
+      }
+    }
+  }
+  rdp(1:far)
+  rdp(c(far:n, 1))
+  which(keep)
+}
+
+# Gaussian smoothing matrix for one grid axis (rows normalised so edges are not darkened)
+.gauss_smoother <- function(n, sd_cells) {
+  idx <- seq_len(n)
+  K <- outer(idx, idx, function(a, b) stats::dnorm(a - b, sd = sd_cells))
+  K / rowSums(K)
+}
+
+# Binary dilation / erosion with a disk of radius r grid cells
+.morph_disk <- function(M, r, op = c("dilate", "erode")) {
+  op <- match.arg(op)
+  if (r < 1) return(M)
+  nx <- nrow(M); ny <- ncol(M)
+  offs <- expand.grid(i = -r:r, j = -r:r)
+  offs <- offs[offs$i^2 + offs$j^2 <= r^2, ]
+  # Outside the grid counts as empty for dilation and as full for erosion
+  P <- matrix(op == "erode", nx + 2 * r, ny + 2 * r)
+  P[(r + 1):(r + nx), (r + 1):(r + ny)] <- M
+  out <- M
+  for (k in seq_len(nrow(offs))) {
+    S <- P[(r + 1 + offs$i[k]):(r + nx + offs$i[k]), (r + 1 + offs$j[k]):(r + ny + offs$j[k])]
+    out <- if (op == "dilate") (out | S) else (out & S)
+  }
+  out
+}
+
+.compute_cluster_boundaries <- function(clean_coords, all_coords, extent_coords, outline_clusters,
+                                        grid_size, bandwidth, coverage, contour_threshold,
+                                        merge_threshold, min_territory_width, padding,
+                                        min_piece_fraction,
+                                        largest_boundary_only) {
+  empty_result <- list(
+    polygons = data.frame(Cluster = character(), Dim_1 = numeric(), Dim_2 = numeric(),
+                          Piece = character()),
+    anchors  = data.frame(Cluster = character(), Piece = character(),
+                          Dim_1 = numeric(), Dim_2 = numeric())
+  )
+  if (nrow(clean_coords) == 0 || length(outline_clusters) == 0) return(empty_result)
+
+  # Shared grid over the whole plotted embedding (5% padding so contours close inside it)
+  r1 <- range(extent_coords$Dim_1); r2 <- range(extent_coords$Dim_2)
+  s1 <- diff(r1); s2 <- diff(r2)
+  gx <- seq(r1[1] - 0.05 * s1, r1[2] + 0.05 * s1, length.out = grid_size)
+  gy <- seq(r2[1] - 0.05 * s2, r2[2] + 0.05 * s2, length.out = grid_size)
+  dx <- gx[2] - gx[1]; dy <- gy[2] - gy[1]
+  mean_span <- (s1 + s2) / 2
+
+  # Smoothing kernels (same bandwidth for every cluster)
+  sd_data <- bandwidth * mean_span
+  Kx <- .gauss_smoother(grid_size, max(sd_data / dx, 0.5))
+  Ky <- .gauss_smoother(grid_size, max(sd_data / dy, 0.5))
+  Kx1 <- .gauss_smoother(grid_size, 1)
+
+  bin_index <- function(x, y) {
+    ix <- pmin(pmax(round((x - gx[1]) / dx) + 1, 1), grid_size)
+    iy <- pmin(pmax(round((y - gy[1]) / dy) + 1, 1), grid_size)
+    ix + (iy - 1) * grid_size
+  }
+
+  # Per-cluster density on the shared grid (binned KDE via separable convolution)
+  density_clusters <- sort(unique(clean_coords$Cluster))
+  clean_bins <- bin_index(clean_coords$Dim_1, clean_coords$Dim_2)
+  dens <- lapply(density_clusters, function(cl) {
+    counts <- tabulate(clean_bins[clean_coords$Cluster == cl], nbins = grid_size^2)
+    Kx %*% matrix(counts, grid_size, grid_size) %*% t(Ky)
+  })
+  names(dens) <- density_clusters
+
+  # Ownership partition: each grid point belongs to the densest cluster there
+  dens_mat <- vapply(dens, as.vector, numeric(grid_size^2))
+  if (is.null(dim(dens_mat))) dens_mat <- matrix(dens_mat, ncol = 1)
+  owner <- density_clusters[max.col(dens_mat, ties.method = "first")]
+  # Grid points supported by less than ~a quarter of one isolated cell are owned by nobody
+  single_cell_peak <- max(Kx) * max(Ky)
+  owner[rowSums(dens_mat) < 0.25 * single_cell_peak] <- NA
+  owner <- matrix(owner, grid_size, grid_size)
+
+  merge_r <- round(merge_threshold * mean_span / mean(c(dx, dy)))
+  pad_r   <- round(padding * mean_span / mean(c(dx, dy)))
+  open_r  <- round(0.5 * min_territory_width * mean_span / mean(c(dx, dy)))
+  grid_pts <- as.matrix(expand.grid(gx, gy))
+
+  polys <- list()
+  anchors <- list()
+
+  for (cl in intersect(outline_clusters, density_clusters)) {
+    D <- dens[[cl]]
+    owned <- !is.na(owner) & owner == cl
+    if (!any(owned)) next
+
+    # Territory this cluster may use: its own grid points plus any foreign strips too thin to
+    # be a real neighbouring population (removed with a morphological opening). Without this,
+    # a narrow streak of another cluster's cells running into this one cuts a slit into the
+    # outline, which looks like a line crossing the cluster and coming back.
+    foreign <- !is.na(owner) & owner != cl
+    if (open_r >= 1) {
+      foreign <- .morph_disk(.morph_disk(foreign, open_r, "erode"), open_r, "dilate")
+    }
+    territory <- !is.na(owner) & !foreign
+
+    # Density level: highest-density region holding `coverage` of the cluster's cells
+    if (!is.null(contour_threshold)) {
+      level <- contour_threshold * max(D[owned])
+    } else {
+      cell_dens <- D[clean_bins[clean_coords$Cluster == cl]]
+      level <- stats::quantile(cell_dens, probs = 1 - coverage, names = FALSE)
+    }
+    if (!is.finite(level) || level <= 0) next
+
+    M <- territory & (D >= level)
+    if (!any(M)) next
+
+    # Join nearby fragments, then clip back to this cluster's own territory
+    if (merge_r >= 1) {
+      M <- .morph_disk(.morph_disk(M, merge_r, "dilate"), merge_r, "erode") & territory
+    }
+    # Outward margin, again limited to this cluster's own territory
+    if (pad_r >= 1) {
+      M <- .morph_disk(M, pad_r, "dilate") & territory
+    }
+
+    # Light smoothing of the mask so the traced line is not stair-stepped
+    Mf <- Kx1 %*% (M * 1) %*% t(Kx1)
+    contours <- grDevices::contourLines(gx, gy, Mf, levels = 0.5)
+    if (length(contours) == 0) next
+
+    pieces <- lapply(contours, function(cc) {
+      x <- cc$x; y <- cc$y
+      if (x[1] != x[length(x)] || y[1] != y[length(y)]) { x <- c(x, x[1]); y <- c(y, y[1]) }
+      cbind(x, y)
+    })
+
+    # Drop holes / nested rings: any ring whose first vertex lies inside another ring
+    if (length(pieces) > 1) {
+      nested <- vapply(seq_along(pieces), function(i) {
+        any(vapply(seq_along(pieces)[-i], function(j) {
+          mgcv::in.out(pieces[[j]], pieces[[i]][1, , drop = FALSE])
+        }, logical(1)))
+      }, logical(1))
+      pieces <- pieces[!nested]
+    }
+
+    # Validate pieces against the real cells of this cluster
+    cl_cells <- as.matrix(all_coords[all_coords$Cluster == cl, c("Dim_1", "Dim_2")])
+    inside <- lapply(pieces, function(p) mgcv::in.out(p, cl_cells))
+    n_inside <- vapply(inside, sum, numeric(1))
+    keep <- which(n_inside >= max(min_piece_fraction * nrow(cl_cells), 3))
+    if (length(keep) == 0) next
+    if (largest_boundary_only) keep <- keep[which.max(n_inside[keep])]
+
+    for (k in seq_along(keep)) {
+      p <- pieces[[keep[k]]]
+      piece_id <- paste0(cl, "_G", k)
+      polys[[piece_id]] <- data.frame(Cluster = cl, Dim_1 = p[, 1], Dim_2 = p[, 2],
+                                      Piece = piece_id)
+
+      # Label anchor: the cell nearest the median of the cells inside this piece
+      in_cells <- cl_cells[inside[[keep[k]]], , drop = FALSE]
+      med <- c(stats::median(in_cells[, 1]), stats::median(in_cells[, 2]))
+      best <- which.min((in_cells[, 1] - med[1])^2 + (in_cells[, 2] - med[2])^2)
+      anchors[[piece_id]] <- data.frame(Cluster = cl, Piece = piece_id,
+                                        Dim_1 = in_cells[best, 1], Dim_2 = in_cells[best, 2])
+    }
+  }
+
+  if (length(polys) == 0) return(empty_result)
+  polygons <- do.call(rbind, polys); rownames(polygons) <- NULL
+  anchors  <- do.call(rbind, anchors); rownames(anchors) <- NULL
+  list(polygons = polygons, anchors = anchors)
+}
+
+
+# ---------------------------------------------------------------------------
+# Custom regions
+# ---------------------------------------------------------------------------
+
+# Turn any supported custom_regions input into a named list of cell names present in `coords`
+.resolve_custom_regions <- function(custom_regions, coords) {
+  if (is.null(custom_regions)) return(NULL)
+
+  if (inherits(custom_regions, "overlay_regions")) {
+    custom_regions <- custom_regions$cells
+  }
+
+  if (is.data.frame(custom_regions)) {
+    need <- c("Label", "Dim_1", "Dim_2")
+    if (!all(need %in% colnames(custom_regions))) {
+      stop("A custom_regions data frame needs columns Label, Dim_1 and Dim_2.")
+    }
+    pts <- as.matrix(coords[, c("Dim_1", "Dim_2")])
+    labs <- unique(as.character(custom_regions$Label))
+    out <- lapply(labs, function(lab) {
+      poly <- as.matrix(custom_regions[custom_regions$Label == lab, c("Dim_1", "Dim_2")])
+      if (nrow(poly) < 3) stop(paste0("Custom region '", lab, "' needs at least 3 vertices."))
+      rownames(coords)[mgcv::in.out(poly, pts)]
+    })
+    names(out) <- labs
+    custom_regions <- out
+  }
+
+  if (is.character(custom_regions)) {
+    stop(paste("custom_regions must be named, e.g. list(\"My population\" = cells).",
+               "CellSelector() returns an unnamed vector, so wrap it in a named list."))
+  }
+  if (!is.list(custom_regions) || is.null(names(custom_regions)) || any(names(custom_regions) == "")) {
+    stop("custom_regions must be a named list of cell-name vectors, a polygon data frame, or SelectOverlayRegions() output.")
+  }
+
+  # Each list entry may be cell names or a polygon (data frame / matrix of Dim_1, Dim_2 vertices)
+  pts <- as.matrix(coords[, c("Dim_1", "Dim_2")])
+  out <- lapply(custom_regions, function(x) {
+    if (is.data.frame(x) || is.matrix(x)) {
+      poly <- as.matrix(x[, if (all(c("Dim_1", "Dim_2") %in% colnames(x))) c("Dim_1", "Dim_2") else 1:2])
+      return(rownames(coords)[mgcv::in.out(poly, pts)])
+    }
+    intersect(as.character(x), rownames(coords))
+  })
+  empty <- names(out)[lengths(out) == 0]
+  if (length(empty) > 0) {
+    warning(paste("These custom regions contain no plotted cells and will be ignored:",
+                  paste(empty, collapse = ", ")))
+    out <- out[lengths(out) > 0]
+  }
+  if (length(out) == 0) return(NULL)
+  out
+}
+
+
+#' Draw custom regions on an embedding
+#'
+#' Opens an interactive window (like Seurat's CellSelector) where you click around groups of cells
+#' to draw polygons and give each one a label. Unlike CellSelector, regions are freehand polygons
+#' rather than rectangles, and you can save several labelled regions in one session. Pass the
+#' result to \code{FeaturePlotWithOverlays(custom_regions = ...)} or \code{AddRegionsToMetadata()}.
+#'
+#' Click on the plot to place polygon corners, type a label, then press "Save region". The polygon
+#' closes itself automatically. Repeat for as many regions as you like, then press "Done".
+#'
+#' @param object A Seurat object.
+#' @param reduction Character. Dimensional reduction to draw on. Default is "umap".
+#' @param group_column Character or NULL. Metadata column used to colour cells (and outline clusters,
+#'   if \code{show_boundaries} is TRUE) so you can see where to draw. Default is "seurat_clusters".
+#' @param dims Integer vector of length 2. Dimensions of the reduction to use. Default is c(1, 2).
+#' @param regions Optional. Output of a previous \code{SelectOverlayRegions()} call to continue editing.
+#' @param show_boundaries Logical. Draw the automatic cluster outlines as a guide. Default is TRUE.
+#' @param max_display_cells Numeric. Cells drawn on screen are randomly downsampled to this number to
+#'   keep the window responsive. Selection always uses every cell. Default is 50000.
+#' @param viewer Where to open the window; see \code{shiny::runGadget}. Default opens in the RStudio
+#'   Viewer pane, or in a browser outside RStudio.
+#' @param ... Boundary settings passed to the guide outlines (e.g. \code{coverage}, \code{bandwidth}).
+#'
+#' @return An object of class "overlay_regions": a list with \code{cells} (a named list of cell names
+#'   per label) and \code{polygons} (a data frame with columns Label, Dim_1, Dim_2). Save it with
+#'   \code{saveRDS()} to reproduce the figure later without redrawing.
+#' @export
+#'
+#' @examples
+#' \dontrun{
+#' # 1. Draw regions interactively. Cells are coloured by DK_annotation and the automatic
+#' #    outlines are shown as dashed guides. Click corners, type a label, press "Save region",
+#' #    repeat for each population, then press "Done".
+#' regions <- SelectOverlayRegions(alasdir,
+#'                                 reduction = "umap",
+#'                                 group_column = "DK_annotation")
+#'
+#' # 2. Inspect what was selected
+#' lengths(regions$cells)        # cells per region
+#' head(regions$polygons)        # polygon corners (Label, Dim_1, Dim_2)
+#'
+#' # 3. Save the regions so the figure can be rebuilt later without redrawing
+#' saveRDS(regions, "alasdir_custom_regions.rds")
+#'
+#' # 4. Plot them with the automatic outlines
+#' FeaturePlotWithOverlays(alasdir, features = "IL1R1",
+#'                         group_column = "DK_annotation", split.by = "TB",
+#'                         custom_regions = regions)
+#'
+#' # 5. Carve the new populations out of their parent clusters instead of nesting them
+#' FeaturePlotWithOverlays(alasdir, features = "IL1R1",
+#'                         group_column = "DK_annotation",
+#'                         custom_regions = regions, custom_mode = "carve")
+#'
+#' # 6. Reopen the window later to add, delete or redraw regions
+#' regions <- SelectOverlayRegions(alasdir, group_column = "DK_annotation",
+#'                                 regions = readRDS("alasdir_custom_regions.rds"))
+#'
+#' # Large datasets: draw fewer cells on screen and skip the guide outlines for speed
+#' regions <- SelectOverlayRegions(alasdir, group_column = "DK_annotation",
+#'                                 max_display_cells = 20000, show_boundaries = FALSE)
+#'
+#' # Open in a browser instead of the RStudio Viewer
+#' regions <- SelectOverlayRegions(alasdir, group_column = "DK_annotation",
+#'                                 viewer = shiny::browserViewer())
+#' }
+SelectOverlayRegions <- function(object,
+                                 reduction = "umap",
+                                 group_column = "seurat_clusters",
+                                 dims = c(1, 2),
+                                 regions = NULL,
+                                 show_boundaries = TRUE,
+                                 max_display_cells = 50000,
+                                 viewer = shiny::paneViewer(),
+                                 ...) {
+  for (pkg in c("shiny", "miniUI")) {
+    if (!requireNamespace(pkg, quietly = TRUE)) stop(paste("Package", pkg, "is required."))
+  }
+  if (!interactive()) stop("SelectOverlayRegions() needs an interactive R session.")
+
+  app <- .overlay_region_app(object, reduction, group_column, dims, regions,
+                             show_boundaries, max_display_cells, ...)
+  shiny::runGadget(app$ui, app$server, viewer = viewer)
+}
+
+# Builds the gadget's UI and server (kept separate so the server can be tested without a browser)
+.overlay_region_app <- function(object, reduction, group_column, dims, regions,
+                                show_boundaries, max_display_cells, ...) {
+  emb <- Seurat::Embeddings(object, reduction = reduction)
+  coords <- data.frame(Dim_1 = emb[, dims[1]], Dim_2 = emb[, dims[2]], row.names = rownames(emb))
+  axis_names <- colnames(emb)[dims]
+
+  if (!is.null(group_column)) {
+    if (!group_column %in% colnames(object@meta.data)) {
+      stop(paste("Metadata column", group_column, "not found in Seurat object."))
+    }
+    coords$Cluster <- as.character(object@meta.data[rownames(coords), group_column])
+  } else {
+    coords$Cluster <- "cells"
+  }
+
+  # Display colours and downsampling
+  groups <- sort(unique(coords$Cluster[!is.na(coords$Cluster)]))
+  pal <- grDevices::hcl.colors(max(length(groups), 2), palette = "Dark 3")[seq_along(groups)]
+  names(pal) <- groups
+  disp_idx <- seq_len(nrow(coords))
+  if (nrow(coords) > max_display_cells) {
+    # Evenly spaced subset: deterministic, and does not touch the user's random number stream
+    disp_idx <- disp_idx[unique(round(seq(1, length(disp_idx), length.out = max_display_cells)))]
+  }
+  disp <- coords[disp_idx, ]
+  disp_col <- grDevices::adjustcolor(ifelse(is.na(disp$Cluster), "grey70", pal[disp$Cluster]),
+                                     alpha.f = 0.35)
+
+  # Optional guide outlines from the automatic method
+  guide_polys <- NULL
+  if (show_boundaries && !is.null(group_column)) {
+    guide_polys <- tryCatch({
+      p <- .guide_boundaries(object, reduction, group_column, dims, ...)
+      p
+    }, error = function(e) NULL)
+  }
+
+  # Group-centre text so the user can orient themselves
+  centres <- stats::aggregate(cbind(Dim_1, Dim_2) ~ Cluster, data = coords, FUN = stats::median)
+
+  pts <- as.matrix(coords[, c("Dim_1", "Dim_2")])
+
+  ui <- miniUI::miniPage(
+    miniUI::gadgetTitleBar(
+      "Draw custom regions: click to place corners, then label and save",
+      right = miniUI::miniTitleBarButton("done", "Done", primary = TRUE)
+    ),
+    miniUI::miniContentPanel(
+      shiny::fillRow(
+        flex = c(4, 1),
+        shiny::plotOutput("plot", height = "100%", click = "plot_click"),
+        shiny::div(
+          style = "padding-left: 12px; overflow-y: auto; height: 100%;",
+          shiny::textInput("label", "Region label", placeholder = "e.g. Mki67hi AM"),
+          shiny::actionButton("save", "Save region", class = "btn-primary", width = "100%"),
+          shiny::br(), shiny::br(),
+          shiny::actionButton("undo", "Undo last corner", width = "100%"),
+          shiny::br(), shiny::br(),
+          shiny::actionButton("clear", "Clear current polygon", width = "100%"),
+          shiny::hr(),
+          shiny::strong("Saved regions"),
+          shiny::tableOutput("regions_table"),
+          shiny::selectInput("delete_which", NULL, choices = character()),
+          shiny::actionButton("delete", "Delete selected region", width = "100%"),
+          shiny::hr(),
+          shiny::textOutput("status")
+        )
+      )
+    )
+  )
+
+  server <- function(input, output, session) {
+    rv <- shiny::reactiveValues(
+      current = data.frame(Dim_1 = numeric(), Dim_2 = numeric()),
+      polygons = if (!is.null(regions)) regions$polygons else
+        data.frame(Label = character(), Dim_1 = numeric(), Dim_2 = numeric()),
+      message = "Click on the plot to start a polygon."
+    )
+
+    region_cells <- shiny::reactive({
+      polys <- rv$polygons
+      labs <- unique(polys$Label)
+      out <- lapply(labs, function(lab) {
+        poly <- as.matrix(polys[polys$Label == lab, c("Dim_1", "Dim_2")])
+        rownames(coords)[mgcv::in.out(poly, pts)]
+      })
+      names(out) <- labs
+      out
+    })
+
+    shiny::observeEvent(input$plot_click, {
+      rv$current <- rbind(rv$current,
+                          data.frame(Dim_1 = input$plot_click$x, Dim_2 = input$plot_click$y))
+      rv$message <- paste(nrow(rv$current), "corner(s) placed.")
+    })
+
+    shiny::observeEvent(input$undo, {
+      if (nrow(rv$current) > 0) rv$current <- rv$current[-nrow(rv$current), , drop = FALSE]
+    })
+
+    shiny::observeEvent(input$clear, {
+      rv$current <- data.frame(Dim_1 = numeric(), Dim_2 = numeric())
+    })
+
+    shiny::observeEvent(input$save, {
+      lab <- if (is.null(input$label)) "" else trimws(input$label)
+      if (nrow(rv$current) < 3) {
+        rv$message <- "Place at least 3 corners before saving."
+        return()
+      }
+      if (lab == "") {
+        rv$message <- "Type a label before saving."
+        return()
+      }
+      if (lab %in% rv$polygons$Label) {
+        rv$message <- paste0("'", lab, "' already exists. Delete it first or use another label.")
+        return()
+      }
+      n_in <- sum(mgcv::in.out(as.matrix(rv$current), pts))
+      rv$polygons <- rbind(rv$polygons, data.frame(Label = lab, rv$current))
+      rv$current <- data.frame(Dim_1 = numeric(), Dim_2 = numeric())
+      rv$message <- paste0("Saved '", lab, "' (", n_in, " cells).")
+      shiny::updateTextInput(session, "label", value = "")
+    })
+
+    shiny::observeEvent(input$delete, {
+      if (!is.null(input$delete_which) && input$delete_which != "") {
+        rv$polygons <- rv$polygons[rv$polygons$Label != input$delete_which, , drop = FALSE]
+      }
+    })
+
+    shiny::observe({
+      shiny::updateSelectInput(session, "delete_which", choices = unique(rv$polygons$Label))
+    })
+
+    output$regions_table <- shiny::renderTable({
+      rc <- region_cells()
+      if (length(rc) == 0) return(NULL)
+      data.frame(Label = names(rc), Cells = lengths(rc))
+    })
+
+    output$status <- shiny::renderText(rv$message)
+
+    output$plot <- shiny::renderPlot({
+      graphics::par(mar = c(4, 4, 1, 1))
+      graphics::plot(disp$Dim_1, disp$Dim_2, pch = 16, cex = 0.3, col = disp_col,
+                     xlab = axis_names[1], ylab = axis_names[2], bty = "l")
+      if (!is.null(guide_polys)) {
+        for (pc in unique(guide_polys$Piece)) {
+          gp <- guide_polys[guide_polys$Piece == pc, ]
+          graphics::polygon(gp$Dim_1, gp$Dim_2, border = "grey40", lty = 2)
+        }
+      }
+      graphics::text(centres$Dim_1, centres$Dim_2, centres$Cluster, cex = 0.8, col = "grey20")
+      polys <- rv$polygons
+      for (lab in unique(polys$Label)) {
+        pp <- polys[polys$Label == lab, ]
+        graphics::polygon(pp$Dim_1, pp$Dim_2, border = "firebrick", lwd = 2,
+                          col = grDevices::adjustcolor("firebrick", 0.08))
+        graphics::text(mean(pp$Dim_1), mean(pp$Dim_2), lab, col = "firebrick", font = 2)
+      }
+      cur <- rv$current
+      if (nrow(cur) > 0) {
+        graphics::points(cur$Dim_1, cur$Dim_2, pch = 19, col = "black")
+        graphics::lines(c(cur$Dim_1, cur$Dim_1[1]), c(cur$Dim_2, cur$Dim_2[1]), lty = 3)
+      }
+    })
+
+    build_result <- function() {
+      structure(list(cells = region_cells(), polygons = rv$polygons,
+                     reduction = reduction, dims = dims),
+                class = "overlay_regions")
+    }
+
+    shiny::observeEvent(input$done, {
+      shiny::stopApp(build_result())
+    })
+    shiny::observeEvent(input$cancel, {
+      shiny::stopApp(NULL)
+    })
+  }
+
+  list(ui = ui, server = server)
+}
+
+# Automatic cluster outlines only (used as a drawing guide in the gadget)
+.guide_boundaries <- function(object, reduction, group_column, dims,
+                                               min_cells = 50, k_neighbors = 10,
+                                               neighbor_homogeneity = 0.85, coverage = 0.95,
+                                               bandwidth = 0.01, grid_size = 300,
+                                               merge_threshold = 0.04, min_territory_width = 0.05,
+                                               padding = 0.01, min_piece_fraction = 0.05, ...) {
+  emb <- Seurat::Embeddings(object, reduction = reduction)
+  co <- data.frame(Dim_1 = emb[, dims[1]], Dim_2 = emb[, dims[2]], row.names = rownames(emb))
+  co$Cluster <- as.character(object@meta.data[rownames(co), group_column])
+  extent <- co[, 1:2]
+  co <- co[!is.na(co$Cluster), ]
+  tab <- table(co$Cluster)
+  co <- co[co$Cluster %in% names(tab)[tab >= min_cells], ]
+  nn <- RANN::nn2(co[, 1:2], k = k_neighbors + 1)$nn.idx[, -1, drop = FALSE]
+  h <- rowSums(matrix(co$Cluster[nn], nrow(co)) == co$Cluster) / k_neighbors
+  .compute_cluster_boundaries(co[h >= neighbor_homogeneity, ], co, extent, unique(co$Cluster),
+                              grid_size, bandwidth, coverage, NULL, merge_threshold,
+                              min_territory_width, padding, min_piece_fraction, TRUE)$polygons
+}
+
+#' Add custom regions to Seurat metadata
+#'
+#' Writes the labels from \code{SelectOverlayRegions()} (or a named list of cell names) into a
+#' metadata column, so the new populations can be used in DimPlot, FindMarkers, etc. Cells outside
+#' every region get \code{base_column}'s label if given, otherwise NA. Where regions overlap, the
+#' region listed later wins.
+#'
+#' @param object A Seurat object.
+#' @param regions \code{SelectOverlayRegions()} output, a named list of cell names, or a polygon
+#'   data frame (Label, Dim_1, Dim_2; requires \code{reduction}).
+#' @param column Character. Name of the new metadata column. Default is "custom_regions".
+#' @param base_column Character or NULL. Existing column to copy labels from for cells outside the
+#'   regions, e.g. "DK_annotation". Default is NULL.
+#' @param reduction Character. Only needed for a polygon data frame. Default is "umap".
+#' @return The Seurat object with the new column.
+#' @export
+#'
+#' @examples
+#' \dontrun{
+#' regions <- readRDS("alasdir_custom_regions.rds")   # from SelectOverlayRegions()
+#'
+#' # New column: region labels, NA for every other cell
+#' alasdir <- AddRegionsToMetadata(alasdir, regions, column = "custom_regions")
+#' table(alasdir$custom_regions, useNA = "ifany")
+#'
+#' # New column that keeps DK_annotation and overwrites only the selected cells,
+#' # i.e. an annotation that includes the new minor populations
+#' alasdir <- AddRegionsToMetadata(alasdir, regions,
+#'                                 column = "DK_annotation_refined",
+#'                                 base_column = "DK_annotation")
+#' DimPlot(alasdir, group.by = "DK_annotation_refined", label = TRUE)
+#'
+#' # Use the refined annotation downstream, e.g. markers of a new population vs its parent
+#' Idents(alasdir) <- "DK_annotation_refined"
+#' markers <- FindMarkers(alasdir, ident.1 = "Mki67hi AM", ident.2 = "AM")
+#'
+#' # Plot it: the new populations now get automatic outlines like any other cluster
+#' FeaturePlotWithOverlays(alasdir, features = "IL1R1",
+#'                         group_column = "DK_annotation_refined", split.by = "TB")
+#'
+#' # Cell names from Seurat's CellSelector work too (wrap them in a named list)
+#' sel <- CellSelector(DimPlot(alasdir, group.by = "DK_annotation"))
+#' alasdir <- AddRegionsToMetadata(alasdir, list("Il1r1hi B" = sel),
+#'                                 column = "DK_annotation_refined",
+#'                                 base_column = "DK_annotation_refined")
+#'
+#' # Or define a region by polygon corners on the UMAP
+#' poly <- data.frame(Label = "B core",
+#'                    Dim_1 = c(1.5, 4.5, 4.5, 1.5),
+#'                    Dim_2 = c(11, 11, 13, 13))
+#' alasdir <- AddRegionsToMetadata(alasdir, poly, column = "b_core", reduction = "umap")
+#' }
+AddRegionsToMetadata <- function(object, regions, column = "custom_regions",
+                                 base_column = NULL, reduction = "umap") {
+  emb <- Seurat::Embeddings(object, reduction = reduction)
+  dims <- if (inherits(regions, "overlay_regions") && !is.null(regions$dims)) regions$dims else c(1, 2)
+  coords <- data.frame(Dim_1 = emb[, dims[1]], Dim_2 = emb[, dims[2]], row.names = rownames(emb))
+  cells <- .resolve_custom_regions(regions, coords)
+  lab <- if (is.null(base_column)) {
+    rep(NA_character_, ncol(object))
+  } else {
+    as.character(object@meta.data[, base_column])
+  }
+  names(lab) <- colnames(object)
+  for (nm in names(cells)) lab[cells[[nm]]] <- nm
+  object[[column]] <- lab
+  object
+}
+
+
+# Column names used inside ggplot2::aes(); declared so R CMD check does not flag them
+utils::globalVariables(c("Dim_1", "Dim_2", "Cluster", "Piece"))

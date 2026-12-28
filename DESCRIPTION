@@ -1,7 +1,7 @@
 Package: SeuratOverlay
 Type: Package
 Title: Outlines and Repelled Labels for Seurat FeaturePlots
-Version: 0.2.1
+Version: 0.4.0
 Authors@R: c(
     person(
       "Dmitri", "Kotov",
@@ -13,11 +13,11 @@ Description: Extends Seurat's FeaturePlot by calculating fast, non-overlapping c
 License: MIT + file LICENSE
 Encoding: UTF-8
 LazyData: true
-RoxygenNote: 8.0.0
-Imports: Seurat, ggplot2, dplyr, RANN, ggrepel, patchwork, MASS, mgcv
+Imports: Seurat, ggplot2, RANN, ggrepel, patchwork, mgcv, miniUI, shiny
 Suggests: 
     knitr,
     rmarkdown,
     testthat (>= 3.0.0)
 VignetteBuilder: knitr
 Config/testthat/edition: 3
+Config/roxygen2/version: 8.1.2
