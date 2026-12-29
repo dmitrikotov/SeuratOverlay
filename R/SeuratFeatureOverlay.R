@@ -33,6 +33,11 @@
 #' @param repel_labels Logical. Whether to repel labels away from centroids. Default is FALSE.
 #' @param show_label_lines Logical. Whether to draw connector lines from repelled labels. Default is FALSE.
 #' @param label_size Numeric. Font size for the cluster labels. Default is 4.
+#' @param label_border Logical. Draw an outline around each label. Default is TRUE.
+#' @param label_background Logical. Draw a white box behind each label's text. With both
+#'   \code{label_border} and \code{label_background} FALSE, labels are plain text. Default is TRUE.
+#' @param line_color Character. Color of the boundary lines (and of label connector lines when
+#'   \code{show_label_lines = TRUE}). Any R color name or hex code. Default is "black".
 #' @param line_width Numeric. Stroke thickness of the boundaries. Default is 0.6.
 #' @param line_type Character. Line type for boundaries (e.g., "dashed", "dotted", "solid"). Default is "dashed".
 #' @param min_cells Numeric. Minimum cell count required to outline/label a cluster. Default is 50.
@@ -103,8 +108,8 @@
 #'
 #' @importFrom Seurat Embeddings FeaturePlot DefaultAssay DefaultAssay<-
 #' @importFrom RANN nn2
-#' @importFrom ggrepel geom_label_repel
-#' @importFrom ggplot2 geom_label geom_polygon theme_minimal labs aes unit theme guides guide_colorbar element_blank element_line element_text
+#' @importFrom ggrepel geom_label_repel geom_text_repel
+#' @importFrom ggplot2 geom_label geom_text geom_polygon theme_minimal labs aes unit theme guides guide_colorbar element_blank element_line element_text
 #' @importFrom patchwork plot_layout plot_annotation wrap_plots
 #' @importFrom grDevices contourLines
 #' @importFrom stats dnorm quantile median
@@ -137,6 +142,9 @@ FeaturePlotOverlay <- function(object,
                                     repel_labels = FALSE,
                                     show_label_lines = FALSE,
                                     label_size = 4,
+                                    label_border = TRUE,
+                                    label_background = TRUE,
+                                    line_color = "black",
                                     line_width = 0.6,
                                     line_type = "dashed",
                                     min_cells = 50,
@@ -391,42 +399,16 @@ FeaturePlotOverlay <- function(object,
       overlay_yr <- range(c(hull_data$Dim_2, centroids$Dim_2))
 
       # --- Step 7: Configure Label Layer ---
-      if (repel_labels) {
-        label_layer <- ggrepel::geom_label_repel(
-          data = centroids,
-          ggplot2::aes(x = Dim_1, y = Dim_2, label = Cluster),
-          fill = "white",
-          color = ifelse(centroids$Custom & !is.null(custom_line_color),
-                         if (is.null(custom_line_color)) "black" else custom_line_color, "black"),
-          fontface = "bold",
-          family = "Helvetica",
-          size = label_size,
-          alpha = 0.85,
-          label.padding = ggplot2::unit(0.2, "lines"),
-          box.padding = 1.2,
-          point.padding = 0,
-          force = 10,
-          segment.color = if (show_label_lines) "grey30" else NA,
-          segment.size = 0.5,
-          min.segment.length = 0,
-          arrow = NULL,
-          inherit.aes = FALSE
-        )
+      label_colors <- if (is.null(custom_line_color)) {
+        rep("black", nrow(centroids))
       } else {
-        label_layer <- ggplot2::geom_label(
-          data = centroids,
-          ggplot2::aes(x = Dim_1, y = Dim_2, label = Cluster),
-          fill = "white",
-          color = ifelse(centroids$Custom & !is.null(custom_line_color),
-                         if (is.null(custom_line_color)) "black" else custom_line_color, "black"),
-          fontface = "bold",
-          family = "Helvetica",
-          size = label_size,
-          alpha = 0.85,
-          label.padding = ggplot2::unit(0.2, "lines"),
-          inherit.aes = FALSE
-        )
+        ifelse(centroids$Custom, custom_line_color, "black")
       }
+      label_layer <- .make_label_layer(
+        data = centroids, colors = label_colors, repel = repel_labels,
+        border = label_border, background = label_background, size = label_size,
+        segment_color = if (show_label_lines) line_color else NA
+      )
 
       # --- Step 8: Build Polygon Layers ---
       base_hulls <- hull_data[!hull_data$Custom, , drop = FALSE]
@@ -435,11 +417,10 @@ FeaturePlotOverlay <- function(object,
         polygon_layer <- ggplot2::geom_polygon(
           data = base_hulls,
           ggplot2::aes(x = Dim_1, y = Dim_2, group = Piece),
-          color = "grey30",
+          color = line_color,
           fill = NA,
           linetype = line_type,
           linewidth = line_width,
-          alpha = 0.75,
           inherit.aes = FALSE
         )
       }
@@ -447,11 +428,10 @@ FeaturePlotOverlay <- function(object,
         custom_polygon_layer <- ggplot2::geom_polygon(
           data = cust_hulls,
           ggplot2::aes(x = Dim_1, y = Dim_2, group = Piece),
-          color = if (is.null(custom_line_color)) "grey30" else custom_line_color,
+          color = if (is.null(custom_line_color)) line_color else custom_line_color,
           fill = NA,
           linetype = if (is.null(custom_line_type)) line_type else custom_line_type,
           linewidth = line_width,
-          alpha = 0.75,
           inherit.aes = FALSE
         )
       }
@@ -648,6 +628,52 @@ FeaturePlotOverlay <- function(object,
     p <- suppressMessages(p + sc_new)
   }
   p
+}
+
+# Cluster label layer: boxed (geom_label) or plain text (geom_text), static or repelled.
+# The way to switch off a label's border changed in ggplot2 4.0 (border.colour replaced the
+# label.size route), so the argument is chosen from what the installed function accepts.
+.make_label_layer <- function(data, colors, repel, border, background, size, segment_color) {
+  common <- list(
+    data = data,
+    mapping = ggplot2::aes(x = Dim_1, y = Dim_2, label = Cluster),
+    color = colors,
+    fontface = "bold",
+    family = "Helvetica",
+    size = size,
+    inherit.aes = FALSE
+  )
+  repel_args <- list(
+    box.padding = 1.2,
+    point.padding = 0,
+    force = 10,
+    segment.color = segment_color,
+    segment.size = 0.5,
+    min.segment.length = 0,
+    arrow = NULL
+  )
+
+  if (!border && !background) {
+    fun <- if (repel) ggrepel::geom_text_repel else ggplot2::geom_text
+    args <- if (repel) c(common, repel_args) else common
+    return(do.call(fun, args))
+  }
+
+  fun <- if (repel) ggrepel::geom_label_repel else ggplot2::geom_label
+  args <- c(common, list(
+    fill = if (background) "white" else NA,
+    alpha = if (background) 0.85 else NA,
+    label.padding = ggplot2::unit(0.2, "lines")
+  ))
+  if (!border) {
+    if ("border.colour" %in% names(formals(fun))) {
+      args$border.colour <- NA
+    } else {
+      args$label.size <- 0
+    }
+  }
+  if (repel) args <- c(args, repel_args)
+  do.call(fun, args)
 }
 
 # Set the stroke of every point layer in a ggplot (used when FeaturePlot has no stroke.size argument)

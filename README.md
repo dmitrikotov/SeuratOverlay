@@ -68,6 +68,9 @@ FeaturePlotOverlay(
   repel_labels = FALSE,
   show_label_lines = FALSE,
   label_size = 4,
+  label_border = TRUE,
+  label_background = TRUE,
+  line_color = "black",
   line_width = 0.6,
   line_type = "dashed",
   min_cells = 50,
@@ -135,6 +138,12 @@ FeaturePlotOverlay(
 
 **label_size**: Font size for the cluster labels. Default is 4.
 
+**label_border**: Draw an outline around each label. Default is TRUE.
+
+**label_background**: Draw a white box behind each label's text. With label_border and label_background both FALSE, labels are plain text. Default is TRUE.
+
+**line_color**: Color of the boundary lines (and label connector lines). Any R color name or hex code. Default is "black".
+
 **line_width**: Stroke thickness of the boundaries. Default is 0.6.
 
 **line_type**: Line type for boundaries (e.g., "dashed", "dotted", "solid"). Default is "dashed".
@@ -173,7 +182,7 @@ FeaturePlotOverlay(
 
 **custom_mode**: "overlay" draws custom outlines on top of the cluster outlines, so a sub-population appears nested inside its parent. "carve" reassigns the selected cells to the custom label first, so the parent's outline goes around the new population. Default is "overlay".
 
-**custom_line_color**: Line and label color for custom regions. NULL draws them exactly like the cluster outlines. Default is NULL.
+**custom_line_color**: Line and label color for custom regions. NULL uses line_color, so they match the cluster outlines. Default is NULL.
 
 **custom_line_type**: Line type for custom regions. NULL uses line_type. Default is NULL.
 

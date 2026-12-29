@@ -15,6 +15,9 @@ FeaturePlotOverlay(
   repel_labels = FALSE,
   show_label_lines = FALSE,
   label_size = 4,
+  label_border = TRUE,
+  label_background = TRUE,
+  line_color = "black",
   line_width = 0.6,
   line_type = "dashed",
   min_cells = 50,
@@ -63,6 +66,14 @@ FeaturePlotOverlay(
 \item{show_label_lines}{Logical. Whether to draw connector lines from repelled labels. Default is FALSE.}
 
 \item{label_size}{Numeric. Font size for the cluster labels. Default is 4.}
+
+\item{label_border}{Logical. Draw an outline around each label. Default is TRUE.}
+
+\item{label_background}{Logical. Draw a white box behind each label's text. With both
+\code{label_border} and \code{label_background} FALSE, labels are plain text. Default is TRUE.}
+
+\item{line_color}{Character. Color of the boundary lines (and of label connector lines when
+\code{show_label_lines = TRUE}). Any R color name or hex code. Default is "black".}
 
 \item{line_width}{Numeric. Stroke thickness of the boundaries. Default is 0.6.}
 
