@@ -79,15 +79,25 @@
 #'   (default) draws them exactly like the cluster outlines.
 #' @param custom_line_type Character or NULL. Line type for custom regions. NULL (default) uses
 #'   \code{line_type}, so custom and cluster outlines match.
-#' @param raster Logical. Whether to rasterize points in the Seurat FeaturePlot. Default is FALSE.
-#' @param stroke.size Numeric or NULL. Outline width of each cell's point. NULL (default) uses 0
-#'   when \code{raster = TRUE} (removes the halo around points in rasterized plots) and Seurat's
-#'   default otherwise. Passed to FeaturePlot when your Seurat version supports it, otherwise
-#'   applied to the point layer directly.
+#' @param raster Logical. Whether to rasterize the cells (points). Boundaries and labels always stay
+#'   vector shapes. Default is FALSE.
+#' @param raster_method How points are rasterized when \code{raster = TRUE}. "ggrastr" (default)
+#'   draws the normal vector FeaturePlot and converts only the point layer to an image with
+#'   \code{ggrastr::rasterise()}, so point size, stroke and draw order look exactly like
+#'   \code{raster = FALSE}, whatever \code{order} is. "seurat" uses FeaturePlot's own rasterization
+#'   (scattermore, or ggrastr with oversized points when \code{order = TRUE} in Seurat 5.5+).
+#'   Falls back to "seurat" if ggrastr is not installed.
+#' @param rast_dpi Numeric. Resolution (dots per inch) of the rasterized points when
+#'   \code{raster_method = "ggrastr"}. Default is 600 (print quality); lower it, e.g. to 300, for smaller files.
+#' @param stroke.size Numeric or NULL. Outline width of each cell's point. NULL (default) uses
+#'   Seurat's default, except with \code{raster = TRUE, raster_method = "seurat"}, where it uses 0
+#'   to remove the halo around rasterized points. Passed to FeaturePlot when your Seurat version
+#'   supports it, otherwise applied to the point layer directly.
 #' @param slot Character. Expression slot/layer to pull data from (e.g., "data", "counts"). Default is "data".
 #' @param assay Character. Assay to pull feature data from. If set, it is made the default assay for
 #'   the plot only. Default is NULL.
-#' @param ... Further arguments passed to \code{Seurat::FeaturePlot}, such as \code{raster.dpi},
+#' @param ... Further arguments passed to \code{Seurat::FeaturePlot}, such as \code{raster.dpi}
+#'   (only used with \code{raster_method = "seurat"}),
 #'   \code{pt.size}, \code{cols}, \code{min.cutoff}, \code{max.cutoff}, \code{keep.scale} or
 #'   \code{alpha}. If \code{cells} or \code{dims} are given, the overlays use them too.
 #'
@@ -108,16 +118,16 @@
 #' \dontrun{
 #' library(Seurat)
 #' data("pbmc_small")
-#' FeaturePlotWithOverlays(
+#' FeaturePlotOverlay(
 #'   object = pbmc_small,
 #'   features = c("CD8A", "GZMB"),
 #'   reduction = "tsne",
 #'   group_column = "groups",
 #'   min_cells = 30,
-#'   raster.dpi = c(1024, 1024)
+#'   raster = TRUE
 #' )
 #' }
-FeaturePlotWithOverlays <- function(object,
+FeaturePlotOverlay <- function(object,
                                     features,
                                     reduction = "umap",
                                     group_column = "seurat_clusters",
@@ -147,6 +157,8 @@ FeaturePlotWithOverlays <- function(object,
                                     custom_line_color = NULL,
                                     custom_line_type = NULL,
                                     raster = FALSE,
+                                    raster_method = c("ggrastr", "seurat"),
+                                    rast_dpi = 600,
                                     stroke.size = NULL,
                                     slot = "data",
                                     assay = NULL,
@@ -157,7 +169,7 @@ FeaturePlotWithOverlays <- function(object,
   reserved <- c("object", "features", "reduction", "split.by", "order", "raster", "slot", "stroke.size")
   clash <- intersect(names(dots), reserved)
   if (length(clash) > 0) {
-    stop(paste("These arguments are set directly by FeaturePlotWithOverlays; pass them as named",
+    stop(paste("These arguments are set directly by FeaturePlotOverlay; pass them as named",
                "arguments instead:", paste(clash, collapse = ", ")))
   }
   fp_formals <- names(formals(Seurat::FeaturePlot))
@@ -450,6 +462,16 @@ FeaturePlotWithOverlays <- function(object,
   if (!is.null(assay)) {
     Seurat::DefaultAssay(object) <- assay
   }
+  # Rasterization: by default draw vector points and rasterize the point layer ourselves, so the
+  # look matches raster = FALSE exactly (Seurat's own rasterizers use different point-size units)
+  raster_method <- match.arg(raster_method)
+  if (isTRUE(raster) && raster_method == "ggrastr" &&
+      !requireNamespace("ggrastr", quietly = TRUE)) {
+    message("ggrastr is not installed; using Seurat's rasterization (raster_method = \"seurat\").")
+    raster_method <- "seurat"
+  }
+  self_rasterize <- isTRUE(raster) && raster_method == "ggrastr"
+
   fp_args <- c(
     list(
       object = object,
@@ -457,12 +479,15 @@ FeaturePlotWithOverlays <- function(object,
       reduction = reduction,
       split.by = split.by,
       order = order,
-      raster = raster,
+      raster = if (self_rasterize) FALSE else raster,
       slot = slot
     ),
     dots
   )
-  if (is.null(stroke.size) && isTRUE(raster)) stroke.size <- 0
+  if (self_rasterize) fp_args$raster.dpi <- NULL
+  # Seurat's own rasterizers draw a halo around points unless the stroke is 0; the ggrastr route
+  # keeps Seurat's normal stroke so it matches raster = FALSE
+  if (is.null(stroke.size) && isTRUE(raster) && !self_rasterize) stroke.size <- 0
   stroke_native <- "stroke.size" %in% fp_formals
   if (!is.null(stroke.size) && stroke_native) fp_args$stroke.size <- stroke.size
   base_plot <- do.call(Seurat::FeaturePlot, fp_args)
@@ -471,6 +496,13 @@ FeaturePlotWithOverlays <- function(object,
       for (i in seq_along(base_plot)) base_plot[[i]] <- .set_point_stroke(base_plot[[i]], stroke.size)
     } else {
       base_plot <- .set_point_stroke(base_plot, stroke.size)
+    }
+  }
+  if (self_rasterize) {
+    if (inherits(base_plot, "patchwork")) {
+      for (i in seq_along(base_plot)) base_plot[[i]] <- .rasterise_points(base_plot[[i]], rast_dpi)
+    } else {
+      base_plot <- .rasterise_points(base_plot, rast_dpi)
     }
   }
 
@@ -623,6 +655,19 @@ FeaturePlotWithOverlays <- function(object,
   for (k in seq_along(p$layers)) {
     if (inherits(p$layers[[k]]$geom, "GeomPoint") || inherits(p$layers[[k]]$geom, "GeomScattermore")) {
       p$layers[[k]]$aes_params$stroke <- stroke
+    }
+  }
+  p
+}
+
+# Convert the point layer(s) of a ggplot to a raster image, leaving every other layer as vectors
+# Uses the ragg engine when available: ggrastr's default "cairo" engine draws point outlines about a
+# third wider than R's PDF device, which makes rasterized cells look bigger than vector ones.
+.rasterise_points <- function(p, dpi) {
+  dev <- if (requireNamespace("ragg", quietly = TRUE)) "ragg" else "cairo_png"
+  for (k in seq_along(p$layers)) {
+    if (inherits(p$layers[[k]]$geom, "GeomPoint")) {
+      p$layers[[k]] <- ggrastr::rasterise(p$layers[[k]], dpi = dpi, dev = dev)
     }
   }
   p
@@ -895,7 +940,7 @@ FeaturePlotWithOverlays <- function(object,
 #' Opens an interactive window (like Seurat's CellSelector) where you click around groups of cells
 #' to draw polygons and give each one a label. Unlike CellSelector, regions are freehand polygons
 #' rather than rectangles, and you can save several labelled regions in one session. Pass the
-#' result to \code{FeaturePlotWithOverlays(custom_regions = ...)} or \code{AddRegionsToMetadata()}.
+#' result to \code{FeaturePlotOverlay(custom_regions = ...)} or \code{AddRegionsToMetadata()}.
 #'
 #' Click on the plot to place polygon corners, type a label, then press "Save region". The polygon
 #' closes itself automatically. Repeat for as many regions as you like, then press "Done".
@@ -935,12 +980,12 @@ FeaturePlotWithOverlays <- function(object,
 #' saveRDS(regions, "alasdir_custom_regions.rds")
 #'
 #' # 4. Plot them with the automatic outlines
-#' FeaturePlotWithOverlays(alasdir, features = "IL1R1",
+#' FeaturePlotOverlay(alasdir, features = "IL1R1",
 #'                         group_column = "DK_annotation", split.by = "TB",
 #'                         custom_regions = regions)
 #'
 #' # 5. Carve the new populations out of their parent clusters instead of nesting them
-#' FeaturePlotWithOverlays(alasdir, features = "IL1R1",
+#' FeaturePlotOverlay(alasdir, features = "IL1R1",
 #'                         group_column = "DK_annotation",
 #'                         custom_regions = regions, custom_mode = "carve")
 #'
@@ -1219,7 +1264,7 @@ SelectOverlayRegions <- function(object,
 #' markers <- FindMarkers(alasdir, ident.1 = "Mki67hi AM", ident.2 = "AM")
 #'
 #' # Plot it: the new populations now get automatic outlines like any other cluster
-#' FeaturePlotWithOverlays(alasdir, features = "IL1R1",
+#' FeaturePlotOverlay(alasdir, features = "IL1R1",
 #'                         group_column = "DK_annotation_refined", split.by = "TB")
 #'
 #' # Cell names from Seurat's CellSelector work too (wrap them in a named list)
@@ -1254,3 +1299,18 @@ AddRegionsToMetadata <- function(object, regions, column = "custom_regions",
 
 # Column names used inside ggplot2::aes(); declared so R CMD check does not flag them
 utils::globalVariables(c("Dim_1", "Dim_2", "Cluster", "Piece"))
+
+#' Deprecated: use FeaturePlotOverlay
+#'
+#' \code{FeaturePlotWithOverlays()} was renamed to \code{FeaturePlotOverlay()}. This alias calls
+#' \code{FeaturePlotOverlay()} with the same arguments and will be removed in a future version.
+#'
+#' @param ... Arguments passed to \code{FeaturePlotOverlay()}.
+#' @return See \code{FeaturePlotOverlay()}.
+#' @export
+#' @keywords internal
+FeaturePlotWithOverlays <- function(...) {
+  .Deprecated("FeaturePlotOverlay", package = "SeuratOverlay",
+              msg = "FeaturePlotWithOverlays() has been renamed to FeaturePlotOverlay(); the old name will be removed in a future version.")
+  FeaturePlotOverlay(...)
+}

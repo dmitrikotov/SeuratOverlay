@@ -54,7 +54,7 @@ Idents(alasdir) <- "DK_annotation_refined"
 markers <- FindMarkers(alasdir, ident.1 = "Mki67hi AM", ident.2 = "AM")
 
 # Plot it: the new populations now get automatic outlines like any other cluster
-FeaturePlotWithOverlays(alasdir, features = "IL1R1",
+FeaturePlotOverlay(alasdir, features = "IL1R1",
                         group_column = "DK_annotation_refined", split.by = "TB")
 
 # Cell names from Seurat's CellSelector work too (wrap them in a named list)

@@ -1,7 +1,7 @@
 # SeuratOverlay
 R package to overlay cluster metadata on top of the Seurat FeaturePlot function.
 
-`FeaturePlotWithOverlays` draws a Seurat FeaturePlot with a boundary line and label around each cluster, so gene expression and cluster annotations can be read from a single plot. Boundaries follow the actual shape of each population, never cross into neighboring clusters, and can be exported as editable vector paths for Adobe Illustrator. Populations that are not in your metadata can be drawn by hand with `SelectOverlayRegions` and outlined alongside the annotated clusters.
+`FeaturePlotOverlay` draws a Seurat FeaturePlot with a boundary line and label around each cluster, so gene expression and cluster annotations can be read from a single plot. Boundaries follow the actual shape of each population, never cross into neighboring clusters, and can be exported as editable vector paths for Adobe Illustrator. Populations that are not in your metadata can be drawn by hand with `SelectOverlayRegions` and outlined alongside the annotated clusters.
 
 # Installing SeuratOverlay
 To install SeuratOverlay and the required dependencies from GitHub run the following code:
@@ -14,10 +14,11 @@ if (!requireNamespace("devtools", quietly = TRUE)) {
 devtools::install_github("dmitrikotov/SeuratOverlay")
 ```
 
-SeuratOverlay requires Seurat (v5) along with RANN, ggrepel, ggplot2, patchwork and mgcv, which are installed automatically. The interactive region selector additionally needs shiny and miniUI:
+SeuratOverlay requires Seurat (v5) along with RANN, ggrepel, ggplot2, patchwork and mgcv, which are installed automatically. Optional packages:
 
 ```R
-install.packages(c("shiny", "miniUI"))
+install.packages(c("ggrastr", "ragg"))   # rasterized points that look identical to vector points
+install.packages(c("shiny", "miniUI"))   # interactive region selector
 ```
 
 # Quick start
@@ -27,35 +28,36 @@ library(Seurat)
 library(SeuratOverlay)
 
 # Outline and label every cluster in a metadata column
-FeaturePlotWithOverlays(seurat_obj, features = "IL1R1", group_column = "cell_type")
+FeaturePlotOverlay(seurat_obj, features = "IL1R1", group_column = "cell_type")
 
 # Several genes, split by condition, with rasterized points
-FeaturePlotWithOverlays(seurat_obj,
+FeaturePlotOverlay(seurat_obj,
                         features = c("IL1R1", "MKI67"),
                         group_column = "cell_type",
                         split.by = "condition",
-                        raster = TRUE,
-                        raster.dpi = c(1024, 1024))
+                        raster = TRUE)
 
 # Only outline selected clusters
-FeaturePlotWithOverlays(seurat_obj, features = "IL1R1", group_column = "cell_type",
+FeaturePlotOverlay(seurat_obj, features = "IL1R1", group_column = "cell_type",
                         idents_to_plot = c("AM", "B", "Endothelial"))
 ```
 
-Any other `Seurat::FeaturePlot` argument (`raster.dpi`, `pt.size`, `cols`, `min.cutoff`, `max.cutoff`, `keep.scale`, `alpha`, ...) can be passed directly to `FeaturePlotWithOverlays`. If `cells` or `dims` are given, the overlays use them too.
+Any other `Seurat::FeaturePlot` argument (`pt.size`, `cols`, `min.cutoff`, `max.cutoff`, `keep.scale`, `alpha`, ...) can be passed directly to `FeaturePlotOverlay`. If `cells` or `dims` are given, the overlays use them too.
 
 # Functions
 
 | Function | Purpose |
 |---|---|
-| `FeaturePlotWithOverlays` | FeaturePlot with cluster boundaries and labels (and optional custom regions). |
+| `FeaturePlotOverlay` | FeaturePlot with cluster boundaries and labels (and optional custom regions). |
 | `SelectOverlayRegions` | Interactive window for drawing and labeling custom regions on the embedding. |
 | `AddRegionsToMetadata` | Writes custom regions into a metadata column for use in DimPlot, FindMarkers, etc. |
 
-# FeaturePlotWithOverlays
+`FeaturePlotOverlay` was previously named `FeaturePlotWithOverlays`. The old name still works but is deprecated.
+
+# FeaturePlotOverlay
 
 ```R
-FeaturePlotWithOverlays(
+FeaturePlotOverlay(
   object,
   features,
   reduction = "umap",
@@ -86,6 +88,8 @@ FeaturePlotWithOverlays(
   custom_line_color = NULL,
   custom_line_type = NULL,
   raster = FALSE,
+  raster_method = c("ggrastr", "seurat"),
+  rast_dpi = 600,
   stroke.size = NULL,
   slot = "data",
   assay = NULL,
@@ -109,15 +113,19 @@ FeaturePlotWithOverlays(
 
 **order**: If TRUE, cells expressing the feature are plotted on top. Default is TRUE.
 
-**raster**: Whether to rasterize points. Default is FALSE.
+**raster**: Whether to rasterize the cells (points). Boundaries and labels always stay vector shapes. Default is FALSE.
 
-**stroke.size**: Outline width of each cell's point. NULL uses 0 when raster = TRUE (removes the halo around rasterized points) and Seurat's default otherwise. Default is NULL.
+**raster_method**: How points are rasterized when raster = TRUE. "ggrastr" draws the normal plot and converts only the cells to an image, so point size, outline and draw order look exactly like raster = FALSE, with either `order` setting. "seurat" uses FeaturePlot's own rasterization. Falls back to "seurat" if ggrastr is not installed. Default is "ggrastr".
+
+**rast_dpi**: Resolution (dots per inch) of the rasterized cells with raster_method = "ggrastr". Default is 600 (print quality); lower it, e.g. to 300, for smaller files.
+
+**stroke.size**: Outline width of each cell's point. NULL uses Seurat's default, except with raster_method = "seurat", where it uses 0 to remove the halo around rasterized points. Default is NULL.
 
 **slot**: Expression slot/layer to pull data from (e.g., "data", "counts"). Default is "data".
 
 **assay**: Assay to pull feature data from. Default is NULL (the object's default assay).
 
-**...**: Further arguments passed to `Seurat::FeaturePlot`, such as `raster.dpi`, `pt.size`, `cols`, `min.cutoff` and `max.cutoff`.
+**...**: Further arguments passed to `Seurat::FeaturePlot`, such as `pt.size`, `cols`, `min.cutoff`, `max.cutoff`, or `raster.dpi` (only used with raster_method = "seurat").
 
 ### Labels and line style
 
@@ -181,12 +189,12 @@ lengths(regions$cells)                       # cells per region
 saveRDS(regions, "custom_regions.rds")      # reuse later without redrawing
 
 # Outline them alongside the annotated clusters
-FeaturePlotWithOverlays(seurat_obj, features = "IL1R1",
+FeaturePlotOverlay(seurat_obj, features = "IL1R1",
                         group_column = "cell_type",
                         custom_regions = regions)
 
 # Carve the new populations out of their parent clusters instead of nesting them
-FeaturePlotWithOverlays(seurat_obj, features = "IL1R1",
+FeaturePlotOverlay(seurat_obj, features = "IL1R1",
                         group_column = "cell_type",
                         custom_regions = regions,
                         custom_mode = "carve")
@@ -212,7 +220,7 @@ A drawn polygon includes every cell inside it, regardless of cluster. Cell names
 
 ```R
 sel <- CellSelector(DimPlot(seurat_obj, group.by = "cell_type"))
-FeaturePlotWithOverlays(seurat_obj, features = "IL1R1", group_column = "cell_type",
+FeaturePlotOverlay(seurat_obj, features = "IL1R1", group_column = "cell_type",
                         custom_regions = list("IL1R1hi B" = sel))
 ```
 
@@ -242,12 +250,12 @@ Where regions overlap, the region listed later wins.
 Each boundary is exported as a single closed path. With the default `simplify_outlines = 0.003`, each path has a manageable number of anchor points that can be dragged with Illustrator's Direct Selection tool (A).
 
 ```R
-p <- FeaturePlotWithOverlays(seurat_obj, features = "IL1R1",
+p <- FeaturePlotOverlay(seurat_obj, features = "IL1R1",
                              group_column = "cell_type", raster = TRUE)
 ggsave("IL1R1.pdf", p, width = 8, height = 7, device = grDevices::pdf, useDingbats = FALSE)
 ```
 
-- `raster = TRUE` keeps the file light so the boundaries and labels are the only vector shapes.
+- `raster = TRUE` keeps the file light so the boundaries and labels are the only vector shapes. Cells are rasterized at 600 dpi by default; lower `rast_dpi` for smaller files.
 - The panel's clipping mask wraps the boundaries; edit through it, or use Object > Clipping Mask > Release.
 - To get smooth curves with handles, select a boundary's anchors and click "Convert selected anchor points to smooth" in the Control bar.
 - Increase `simplify_outlines` (e.g. 0.006-0.01) for fewer anchors, or set it to 0 for full detail.

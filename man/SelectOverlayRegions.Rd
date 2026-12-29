@@ -47,7 +47,7 @@ An object of class "overlay_regions": a list with \code{cells} (a named list of 
 Opens an interactive window (like Seurat's CellSelector) where you click around groups of cells
 to draw polygons and give each one a label. Unlike CellSelector, regions are freehand polygons
 rather than rectangles, and you can save several labelled regions in one session. Pass the
-result to \code{FeaturePlotWithOverlays(custom_regions = ...)} or \code{AddRegionsToMetadata()}.
+result to \code{FeaturePlotOverlay(custom_regions = ...)} or \code{AddRegionsToMetadata()}.
 }
 \details{
 Click on the plot to place polygon corners, type a label, then press "Save region". The polygon
@@ -70,12 +70,12 @@ head(regions$polygons)        # polygon corners (Label, Dim_1, Dim_2)
 saveRDS(regions, "alasdir_custom_regions.rds")
 
 # 4. Plot them with the automatic outlines
-FeaturePlotWithOverlays(alasdir, features = "IL1R1",
+FeaturePlotOverlay(alasdir, features = "IL1R1",
                         group_column = "DK_annotation", split.by = "TB",
                         custom_regions = regions)
 
 # 5. Carve the new populations out of their parent clusters instead of nesting them
-FeaturePlotWithOverlays(alasdir, features = "IL1R1",
+FeaturePlotOverlay(alasdir, features = "IL1R1",
                         group_column = "DK_annotation",
                         custom_regions = regions, custom_mode = "carve")
 
